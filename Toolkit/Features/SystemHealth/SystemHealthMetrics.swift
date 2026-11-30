@@ -23,6 +23,12 @@ struct SystemHealthSnapshot: Equatable {
         Self.levelForMemory(memoryUsage)
     }
 
+    var statusDotStatus: SystemHealthStatus {
+        // Low battery only matters when running on battery power.
+        let batteryStatus = batteryIsCharging == true ? .good : levelForBattery(batteryLevel)
+        return max(memoryStatus, batteryStatus)
+    }
+
     var needsAttention: Bool {
         menuBarStatus != .good
     }
@@ -35,8 +41,9 @@ struct SystemHealthSnapshot: Equatable {
 
     private func levelForBattery(_ value: Double?) -> SystemHealthStatus {
         guard let value else { return .good }
-        if value < 15 { return .critical }
-        if value < 25 { return .attention }
+        let percent = value.rounded()
+        if percent <= 15 { return .critical }
+        if percent <= 30 { return .attention }
         return .good
     }
 

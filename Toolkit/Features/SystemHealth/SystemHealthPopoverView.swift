@@ -328,8 +328,9 @@ struct SystemHealthPopoverView: View {
 
     private func toneForBattery(_ value: Double?) -> Color {
         guard let value else { return Self.green }
-        if value < 15 { return Self.subtleRed }
-        if value < 25 { return Self.amber }
+        let percent = value.rounded()
+        if percent <= 15 { return Self.subtleRed }
+        if percent <= 30 { return Self.amber }
         return Self.green
     }
 

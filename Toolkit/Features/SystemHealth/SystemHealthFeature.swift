@@ -98,7 +98,7 @@ final class SystemHealthFeature: NSObject, AppFeature {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.latestSnapshot = self.snapshotPreservingProcessDataIfNeeded(snapshot)
-                self.updateStatusDot(for: snapshot.memoryStatus)
+                self.updateStatusDot(for: snapshot.statusDotStatus)
                 guard self.panel?.isVisible == true else { return }
                 self.model.snapshot = self.latestSnapshot
             }
@@ -110,7 +110,7 @@ final class SystemHealthFeature: NSObject, AppFeature {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.latestSnapshot = self.snapshotPreservingProcessDataIfNeeded(snapshot)
-                self.updateStatusDot(for: snapshot.memoryStatus)
+                self.updateStatusDot(for: snapshot.statusDotStatus)
 
                 guard publishToPopover, self.panel?.isVisible == true else { return }
                 self.model.snapshot = self.latestSnapshot
