@@ -31,6 +31,7 @@ final class SystemHealthFeature: NSObject, AppFeature {
     private var refreshTimer: Timer?
     private var powerSourceRunLoopSource: CFRunLoopSource?
     private var latestSnapshot: SystemHealthSnapshot = .empty
+    private let lowBatteryNotifier = LowBatteryNotifier()
 
     func start() {
         guard statusItem == nil else { return }
@@ -55,12 +56,14 @@ final class SystemHealthFeature: NSObject, AppFeature {
         }
 
         startPowerSourceMonitoring()
+        lowBatteryNotifier.start()
     }
 
     func stop() {
         refreshTimer?.invalidate()
         refreshTimer = nil
         stopPowerSourceMonitoring()
+        lowBatteryNotifier.stop()
         closePanel()
 
         if let statusItem {
@@ -99,6 +102,7 @@ final class SystemHealthFeature: NSObject, AppFeature {
                 guard let self else { return }
                 self.latestSnapshot = self.snapshotPreservingProcessDataIfNeeded(snapshot)
                 self.updateStatusDot(for: snapshot.statusDotStatus)
+                self.lowBatteryNotifier.evaluate(snapshot)
                 guard self.panel?.isVisible == true else { return }
                 self.model.snapshot = self.latestSnapshot
             }
@@ -111,6 +115,7 @@ final class SystemHealthFeature: NSObject, AppFeature {
                 guard let self else { return }
                 self.latestSnapshot = self.snapshotPreservingProcessDataIfNeeded(snapshot)
                 self.updateStatusDot(for: snapshot.statusDotStatus)
+                self.lowBatteryNotifier.evaluate(snapshot)
 
                 guard publishToPopover, self.panel?.isVisible == true else { return }
                 self.model.snapshot = self.latestSnapshot
