@@ -8,6 +8,7 @@ struct WritingFixSettingsView: View {
     }
 
     @ObservedObject var bootstrapper: AppBootstrapper
+    @ObservedObject private var history = RewriteHistoryStore.shared
 
     @State private var editingRuleID: UUID?
     @State private var ruleDrafts: [UUID: WritingFixRuleDraft] = [:]
@@ -91,6 +92,8 @@ struct WritingFixSettingsView: View {
                         .padding(.top, 4)
                     }
                 }
+
+                historySettings
             }
         }
         .onAppear {
@@ -105,6 +108,25 @@ struct WritingFixSettingsView: View {
             return bootstrapper.writingFixRules + [pendingRule]
         }
         return bootstrapper.writingFixRules
+    }
+
+    private var historySettings: some View {
+        SettingsCard {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Shortcut history")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("\(history.entries.count) rewrites saved")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Open History") {
+                    RewriteHistoryWindowController.shared.present()
+                }
+                .controlSize(.small)
+            }
+        }
     }
 
     private var cliSettings: some View {

@@ -64,7 +64,7 @@ final class FocusedTextInputResolver {
     }
 
     func replaceSelectedText(in input: FocusedTextInput, with text: String) -> Bool {
-        _ = AXUIElementSetAttributeValue(input.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        focusIfNeeded(input.element)
         pasteString(text)
         return true
     }
@@ -97,7 +97,7 @@ final class FocusedTextInputResolver {
             return replaceText(in: input, with: String(text.dropLast(suffixLength)) + replacement)
         }
 
-        _ = AXUIElementSetAttributeValue(input.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        focusIfNeeded(input.element)
         for _ in 0..<suffixLength {
             sendKey(keyCode: 51, flags: []) // Delete
         }
@@ -304,10 +304,18 @@ final class FocusedTextInputResolver {
     }
 
     private func pasteReplacement(_ replacement: String, into element: AXUIElement) -> Bool {
-        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        focusIfNeeded(element)
         sendKey(keyCode: 0, flags: .maskCommand) // A
         pasteString(replacement)
         return true
+    }
+
+    /// Writing AXFocused on a Chrome web element re-runs focus and resets the
+    /// editor's selection model (Lexical/Draft/ProseMirror), which leaves
+    /// Backspace dead after the paste. The element is already focused there.
+    private func focusIfNeeded(_ element: AXUIElement) {
+        guard !isInsideWebContent(element) else { return }
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     }
 
     private func pasteString(_ string: String) {

@@ -137,6 +137,11 @@ final class WritingFixFeature: AppFeature {
                 systemPrompt: systemPrompt
             )
             show(display.completedText(with: corrected), in: input)
+            RewriteHistoryStore.shared.add(
+                originalText: textToFix,
+                rewrittenText: corrected,
+                appName: NSWorkspace.shared.frontmostApplication?.localizedName
+            )
         } catch {
             show(display.statusText(for: textToFix, failed: true), in: input)
             NSLog("Writing fix shortcut failed: %@", error.localizedDescription)
