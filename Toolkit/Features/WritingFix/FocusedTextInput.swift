@@ -245,9 +245,19 @@ final class FocusedTextInputResolver {
     }
 
     private func isInsideWebContent(_ element: AXUIElement) -> Bool {
+        // Chromium/WebKit expose DOM attributes only on web elements. This is cheap
+        // and works even when the page nests deeper than the ancestor walk below.
+        var namesRef: CFArray?
+        if AXUIElementCopyAttributeNames(element, &namesRef) == .success,
+           let names = namesRef as? [String],
+           names.contains("AXDOMClassList") || names.contains("AXDOMIdentifier") {
+            return true
+        }
+
+        // X's compose box sits more than 24 levels below its AXWebArea.
         var current: AXUIElement? = element
         var depth = 0
-        while let node = current, depth < 24 {
+        while let node = current, depth < 100 {
             if stringAttribute(kAXRoleAttribute as String, from: node) == "AXWebArea" {
                 return true
             }
