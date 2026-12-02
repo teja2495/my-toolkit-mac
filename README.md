@@ -24,6 +24,9 @@ Shows current playback controls at the top center of the display. On Macs with a
 ### App Windows (Dock Hover)
 Hover an app icon in the Dock to peek at that app's open windows by title. Configurable hover delay. For VS Code, you can also configure a list of favorite folders to show in the popup instead — tap a row to open the folder directly. Right-click an icon to suppress the popup for that app until you move away.
 
+### GitHub Issues
+A window that lists open issues in your own repositories, optionally filtered by labels to show or hide in Settings. A button shows the 10 most recently closed issues. Each row shows the title, repository, author, and labels, with a dot when someone else has commented since you last read it. Select an issue to read it and all its comments. It uses your [GitHub CLI](https://cli.github.com) login, so run `gh auth login` first. Toolkit doesn't store the token and doesn't change anything on GitHub. Open it from Settings or with the `toolkit://open/github-issues` URL, for example from a launcher.
+
 ## Requirements
 
 - macOS (built with Xcode / SwiftUI)

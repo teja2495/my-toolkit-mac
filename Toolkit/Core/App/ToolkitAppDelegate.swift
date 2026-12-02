@@ -18,7 +18,15 @@ final class ToolkitAppDelegate: NSObject, NSApplicationDelegate {
             pendingShareURLPaths.removeAll()
         }
     }
+    var onOpenRoute: ((String) -> Void)? {
+        didSet {
+            guard let onOpenRoute, !pendingOpenRoutes.isEmpty else { return }
+            pendingOpenRoutes.forEach(onOpenRoute)
+            pendingOpenRoutes.removeAll()
+        }
+    }
     private var pendingOpenFileURLs: [URL] = []
+    private var pendingOpenRoutes: [String] = []
     private var pendingShareURLPaths: [URL] = []
     private let logger = Logger(subsystem: "com.tk.toolkit", category: "ToolkitAppDelegate")
 
@@ -64,6 +72,16 @@ final class ToolkitAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        if let route = Self.openRoute(from: url) {
+            logger.debug("Received open route \(route, privacy: .public)")
+            if let onOpenRoute {
+                onOpenRoute(route)
+            } else {
+                pendingOpenRoutes.append(route)
+            }
+            return
+        }
+
         let sharedFileURLs = Self.sharedFileURLs(from: url)
         guard !sharedFileURLs.isEmpty else { return }
 
@@ -73,6 +91,13 @@ final class ToolkitAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             pendingShareURLPaths.append(contentsOf: sharedFileURLs)
         }
+    }
+
+    /// `toolkit://open/github-issues` → "github-issues".
+    private static func openRoute(from url: URL) -> String? {
+        guard url.scheme == "toolkit", url.host == "open" else { return nil }
+        let route = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return route.isEmpty ? nil : route
     }
 
     private static func sharedFileURLs(from url: URL) -> [URL] {

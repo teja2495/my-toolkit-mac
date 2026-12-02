@@ -26,6 +26,9 @@ struct ToolkitApp: App {
                     appDelegate.onOpenShareURLPaths = { urls in
                         bootstrapper.handleSharedFiles(urls)
                     }
+                    appDelegate.onOpenRoute = { route in
+                        bootstrapper.handleOpenRoute(route)
+                    }
                 }
         }
     }

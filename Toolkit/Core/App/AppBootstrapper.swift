@@ -157,6 +157,14 @@ final class AppBootstrapper: ObservableObject {
             systemImage: "computermouse"
         ),
         FeatureDescriptor(
+            id: "github-issues",
+            title: "Quick Search Issues",
+            summary: "A window that lists Quick Search issues and its latest release, and marks issues with new comments.",
+            requiresAccessibilityAccess: false,
+            isEnabled: true,
+            systemImage: "checklist"
+        ),
+        FeatureDescriptor(
             id: "miscellaneous",
             title: "Miscellaneous",
             summary: "Small system tweaks and utility behaviors.",
@@ -264,6 +272,26 @@ final class AppBootstrapper: ObservableObject {
         }
     }
 
+    /// Comma-separated labels; an issue needs one of them to show. Empty shows all.
+    @Published var githubIssuesIncludeLabels: String {
+        didSet {
+            UserDefaults.standard.set(githubIssuesIncludeLabels, forKey: Self.githubIssuesIncludeLabelsKey)
+            (liveFeatures["github-issues"] as? GitHubIssuesFeature)?.filter = githubIssuesFilter
+        }
+    }
+
+    /// Comma-separated labels that hide an issue.
+    @Published var githubIssuesExcludeLabels: String {
+        didSet {
+            UserDefaults.standard.set(githubIssuesExcludeLabels, forKey: Self.githubIssuesExcludeLabelsKey)
+            (liveFeatures["github-issues"] as? GitHubIssuesFeature)?.filter = githubIssuesFilter
+        }
+    }
+
+    private var githubIssuesFilter: GitHubIssuesFilter {
+        GitHubIssuesFilter(include: githubIssuesIncludeLabels, exclude: githubIssuesExcludeLabels)
+    }
+
     let accessibilityPermissionManager = AccessibilityPermissionManager()
     let screenRecordingPermissionManager = ScreenRecordingPermissionManager()
 
@@ -281,6 +309,8 @@ final class AppBootstrapper: ObservableObject {
     private static let vscodeFolderShortcutsKey = "vscodeFolderShortcuts"
     private static let accessibilityFeaturesMasterEnabledKey = "accessibilityFeaturesMasterEnabled"
     private static let phoneClipboardSyncEnabledKey = "phoneClipboardSyncEnabled"
+    private static let githubIssuesIncludeLabelsKey = "githubIssuesIncludeLabels"
+    private static let githubIssuesExcludeLabelsKey = "githubIssuesExcludeLabels"
     private static let featureEnabledKeyPrefix = "featureEnabled."
     private static let defaultWritingFixPrompt = GrammarTypoCorrector.defaultPromptTemplate
 
@@ -310,6 +340,8 @@ final class AppBootstrapper: ObservableObject {
         phoneClipboardSyncEnabled = UserDefaults.standard.object(forKey: Self.phoneClipboardSyncEnabledKey) as? Bool ?? true
         openLogiButtonActions = Self.loadOpenLogiActions(key: Self.openLogiButtonActionKey(for:))
         openLogiDoubleClickActions = Self.loadOpenLogiActions(key: Self.openLogiDoubleClickActionKey(for:))
+        githubIssuesIncludeLabels = UserDefaults.standard.string(forKey: Self.githubIssuesIncludeLabelsKey) ?? ""
+        githubIssuesExcludeLabels = UserDefaults.standard.string(forKey: Self.githubIssuesExcludeLabelsKey) ?? ""
         restoreFeatureEnabledStates()
         if resolvedDelay != savedDelay {
             UserDefaults.standard.set(resolvedDelay, forKey: Self.dockHoverPopupDelayKey)
@@ -392,6 +424,20 @@ final class AppBootstrapper: ObservableObject {
         (liveFeatures["clipboard-history"] as? ClipboardHistoryFeature)?.showPanel()
     }
 
+    func showGitHubIssues() {
+        (liveFeatures["github-issues"] as? GitHubIssuesFeature)?.showWindow()
+    }
+
+    /// `toolkit://open/<feature>` from other apps, such as a launcher.
+    func handleOpenRoute(_ route: String) {
+        switch route {
+        case "github-issues":
+            showGitHubIssues()
+        default:
+            break
+        }
+    }
+
     func phoneIntegrationController() -> PhoneBridgeController {
         ensureFeatureExists(PhoneIntegrationFeature())
         return (liveFeatures["phone-integration"] as? PhoneIntegrationFeature)?.controller ?? PhoneBridgeController()
@@ -438,6 +484,7 @@ final class AppBootstrapper: ObservableObject {
         ensureFeatureExists(BlockMusicAutoLaunchFeature())
         ensureFeatureExists(ClipboardHistoryFeature())
         ensureFeatureExists(ScreenCaptureFeature())
+        ensureFeatureExists(GitHubIssuesFeature())
 
         if accessibilityPermissionManager.isTrusted {
             let feature = DockWindowHoverFeature()
@@ -540,6 +587,9 @@ final class AppBootstrapper: ObservableObject {
                 openLogiFeature.buttonActions = openLogiButtonActions
                 openLogiFeature.doubleClickActions = openLogiDoubleClickActions
             }
+            if let gitHubIssuesFeature = liveFeatures[feature.id] as? GitHubIssuesFeature {
+                gitHubIssuesFeature.filter = githubIssuesFilter
+            }
             return
         }
 
@@ -566,6 +616,9 @@ final class AppBootstrapper: ObservableObject {
         if let openLogiFeature = feature as? OpenLogiFeature {
             openLogiFeature.buttonActions = openLogiButtonActions
             openLogiFeature.doubleClickActions = openLogiDoubleClickActions
+        }
+        if let gitHubIssuesFeature = feature as? GitHubIssuesFeature {
+            gitHubIssuesFeature.filter = githubIssuesFilter
         }
         liveFeatures[feature.id] = feature
     }

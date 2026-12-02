@@ -1,0 +1,1787 @@
+import AppKit
+import SwiftUI
+import WebKit
+
+private struct IssuesTextScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1
+}
+
+extension EnvironmentValues {
+    /// ⌘⇧+ / ⌘⇧− text size for the GitHub Issues window.
+    var issuesTextScale: CGFloat {
+        get { self[IssuesTextScaleKey.self] }
+        set { self[IssuesTextScaleKey.self] = newValue }
+    }
+}
+
+private struct ScaledFont: ViewModifier {
+    @Environment(\.issuesTextScale) private var scale
+    let size: CGFloat
+    let weight: Font.Weight
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: size * scale, weight: weight))
+    }
+}
+
+private extension View {
+    func scaledFont(_ size: CGFloat, weight: Font.Weight = .regular) -> some View {
+        modifier(ScaledFont(size: size, weight: weight))
+    }
+}
+
+/// The GitHub Issues window. It loads data only when it opens or you refresh; nothing polls.
+@MainActor
+final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
+    /// Created on first use, so a disabled feature never builds the window.
+    private(set) static var existing: GitHubIssuesWindowController?
+
+    static var shared: GitHubIssuesWindowController {
+        if let existing { return existing }
+        let controller = GitHubIssuesWindowController()
+        existing = controller
+        return controller
+    }
+
+    let model = GitHubIssuesModel()
+
+    private init() {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 1080, height: 720),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        // No title text: the issue header sits in the title bar area instead. (Hiding the title
+        // outright moves the toolbar buttons to the leading edge, over the header.)
+        window.title = ""
+        window.minSize = CGSize(width: 760, height: 460)
+        window.isReleasedWhenClosed = false
+        // Stay open (and in the shot) when a screenshot is taken.
+        window.identifier = BackgroundToolkitWindows.stayVisibleIdentifier
+        window.setFrameAutosaveName("GitHubIssuesWindow")
+        super.init(window: window)
+        window.contentView = NSHostingView(rootView: GitHubIssuesView(model: model))
+        window.delegate = self
+        if window.frame.origin == .zero { window.center() }
+        // ⌘⇧+ and ⌘⇧− change the text size while this window is in front.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.window,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .shift]
+            else { return event }
+            switch event.charactersIgnoringModifiers {
+            case "=", "+":
+                self.model.changeTextScale(by: 1)
+                return nil
+            case "-", "_":
+                self.model.changeTextScale(by: -1)
+                return nil
+            default:
+                return event
+            }
+        }
+        contextMenuMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
+            guard let self else { return event }
+            return self.showContextMenu(for: event)
+        }
+        // ⌘R refresh and ⌘N new issue, handled here so app menu shortcuts can't take them.
+        commandMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.window,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
+            else { return event }
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "r":
+                self.model.refreshCurrent()
+                return nil
+            case "n":
+                self.model.startNewIssue()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private var keyMonitor: Any?
+    private var contextMenuMonitor: Any?
+
+    /// Right-click anywhere (except in a text box) shows Reload and the GitHub links.
+    private func showContextMenu(for event: NSEvent) -> NSEvent? {
+        guard let window, event.window === window,
+              let hit = window.contentView?.hitTest(event.locationInWindow) ?? window.contentView
+        else { return event }
+        // Text boxes keep their own menu (cut, copy, paste).
+        if hit is NSTextView || hit is NSTextField { return event }
+
+        let model = self.model
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(ClosureMenuItem("Reload", symbol: "arrow.clockwise") { model.refreshCurrent() })
+        menu.addItem(.separator())
+        let current: (title: String, url: URL)? = model.isShowingRelease
+            ? model.latestRelease.map { ("Open \($0.title) on GitHub", $0.htmlURL) }
+            : model.selectedIssue.map { ("Open Issue #\($0.number) on GitHub", $0.htmlURL) }
+        let openCurrent = ClosureMenuItem(
+            current?.title ?? "Open Issue on GitHub",
+            symbol: "arrow.up.right.square"
+        ) {
+            if let url = current?.url { NSWorkspace.shared.open(url) }
+        }
+        openCurrent.isEnabled = current != nil
+        menu.addItem(openCurrent)
+        menu.addItem(ClosureMenuItem("Open GitHub", symbol: "safari") {
+            NSWorkspace.shared.open(GitHubIssuesAPI.issuesPageURL)
+        })
+        NSMenu.popUpContextMenu(menu, with: event, for: hit)
+        return nil
+    }
+    private var commandMonitor: Any?
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func present(filter: GitHubIssuesFilter) {
+        let filterChanged = model.filter != filter
+        model.filter = filter
+        NSApp.activate(ignoringOtherApps: true)
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        // Fresh data each time it opens; skip only if the same filter is already loading.
+        if filterChanged || !model.isLoading {
+            model.refresh()
+        }
+        model.refreshReleases()
+    }
+
+    func hide() {
+        window?.orderOut(nil)
+    }
+}
+
+private struct GitHubIssuesView: View {
+    @ObservedObject var model: GitHubIssuesModel
+    @State private var columnVisibility = NavigationSplitViewVisibility.all
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar
+                .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(min: 300, ideal: 360, max: 480)
+        } detail: {
+            detail
+        }
+        .overlay {
+            if let image = model.viewedImage {
+                ImageViewer(
+                    image: image,
+                    close: { model.viewedImage = nil },
+                    refresh: { model.refreshViewedImage() }
+                )
+            }
+        }
+        // An invisible item keeps the toolbar (and so the title bar's height) the same in every
+        // view; without it the layout jumps when the release or new-issue view has no toolbar items.
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Color.clear.frame(width: 1, height: 1)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        .frame(minWidth: 760, minHeight: 460)
+        .environment(\.issuesTextScale, model.textScale)
+        .onChange(of: model.selection) { _, selection in
+            if selection != nil { model.isComposingIssue = false }
+        }
+    }
+
+    @ViewBuilder
+    private var sidebar: some View {
+        openList
+            .safeAreaInset(edge: .top, spacing: 0) {
+                sidebarHeader
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                footer
+            }
+    }
+
+    private var sidebarHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                HStack(spacing: 7) {
+                    Image("GitHubMark")
+                        .resizable()
+                        .frame(width: 16, height: 16)
+                    Text("Quick Search")
+                        .scaledFont(13, weight: .semibold)
+                }
+                Spacer()
+                Button {
+                    model.startNewIssue()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .scaledFont(14)
+                        .foregroundStyle(model.isComposingIssue ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("New issue (⌘N)")
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            .padding(.horizontal, 8)
+
+            if let release = model.latestRelease {
+                Button {
+                    model.showLatestRelease()
+                } label: {
+                    LatestReleaseCard(
+                        release: release,
+                        isSelected: model.isShowingRelease,
+                        update: model.apkUpdates[release.id]
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Show the release notes and files")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private var openList: some View {
+        if let error = model.errorMessage, model.issues.isEmpty {
+            MessageView(systemImage: "exclamationmark.triangle", title: "Couldn't load issues", message: error) {
+                Button("Try Again") { model.refresh() }
+            }
+        } else if model.isLoading && model.issues.isEmpty && model.closedIssues.isEmpty {
+            ProgressView()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List(selection: $model.selection) {
+                if !newIssues.isEmpty {
+                    Section {
+                        ForEach(newIssues) { issue in
+                            IssueRow(issue: issue, isUnread: false)
+                                .tag(issue.id)
+                                .listRowBackground(rowBackground(for: issue, isNew: true))
+                        }
+                    } header: {
+                        Text("Unread")
+                            .background(SubtleScrollers())
+                    }
+                }
+
+                Section {
+                    if seenIssues.isEmpty && newIssues.isEmpty && otherIssues.isEmpty {
+                        Text("No open issues.")
+                            .scaledFont(12)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                            .selectionDisabled()
+                    }
+                    ForEach(seenIssues) { issue in
+                        IssueRow(issue: issue, isUnread: model.unreadKeys.contains(issue.key))
+                            .tag(issue.id)
+                            .listRowBackground(rowBackground(for: issue))
+                    }
+                } header: {
+                    Text("Open")
+                        .background(SubtleScrollers())
+                }
+
+                if !otherIssues.isEmpty {
+                    Section {
+                        ForEach(otherIssues) { issue in
+                            IssueRow(issue: issue, isUnread: model.unreadKeys.contains(issue.key))
+                                .tag(issue.id)
+                                .listRowBackground(rowBackground(for: issue))
+                        }
+                    } header: {
+                        Text("Other")
+                    }
+                }
+
+                if model.showsClosed {
+                    Section {
+                        if closedIssues.isEmpty {
+                            HStack {
+                                if model.isLoadingClosed {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text("No closed issues.")
+                                        .scaledFont(12)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 6)
+                            .selectionDisabled()
+                        }
+                        ForEach(closedIssues) { issue in
+                            IssueRow(issue: issue, isUnread: false)
+                                .tag(issue.id)
+                                .listRowBackground(rowBackground(for: issue))
+                        }
+                    } header: {
+                        Text("Closed · Recent Activity")
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+        }
+    }
+
+    /// The list's own highlight is off (see `SubtleScrollers`); selection is this soft grey instead,
+    /// like an unfocused sidebar. New issues get a faint accent tint.
+    @ViewBuilder
+    private func rowBackground(for issue: GitHubIssue, isNew: Bool = false) -> some View {
+        let fill: Color? = model.selection == issue.id
+            ? Color.primary.opacity(0.1)
+            : (isNew ? Color.accentColor.opacity(0.1) : nil)
+        if let fill {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(fill)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 1)
+        }
+    }
+
+    /// Open issues never opened in Toolkit, or with comments from others since you last read them.
+    private var newIssues: [GitHubIssue] {
+        model.issues.filter(isUnread)
+    }
+
+    private var seenIssues: [GitHubIssue] {
+        model.issues.filter { !isUnread($0) && !isOther($0) }
+    }
+
+    /// Open issues parked with one of `otherLabels`, kept out of the way under Open.
+    private var otherIssues: [GitHubIssue] {
+        model.issues.filter { !isUnread($0) && isOther($0) }
+    }
+
+    private func isUnread(_ issue: GitHubIssue) -> Bool {
+        model.newKeys.contains(issue.key) || model.unreadKeys.contains(issue.key)
+    }
+
+    private static let otherLabels: Set<String> = ["pending-release", "evidence required / invalid"]
+
+    private func isOther(_ issue: GitHubIssue) -> Bool {
+        issue.labels.contains { Self.otherLabels.contains($0.name.lowercased()) }
+    }
+
+    private var closedIssues: [GitHubIssue] { model.closedIssues }
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            if model.isLoading {
+                ProgressView().controlSize(.mini)
+            } else if model.errorMessage != nil {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help(model.errorMessage ?? "")
+            }
+            Text(footerText)
+            if !model.unreadKeys.isEmpty {
+                Text("·")
+                Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                Text("\(model.unreadKeys.count) unread")
+            }
+            Spacer()
+            Button(model.showsClosed ? "Hide Closed" : "Show Last \(GitHubIssuesModel.closedLimit) Closed") {
+                model.showsClosed.toggle()
+            }
+            .buttonStyle(.borderless)
+            .scaledFont(11, weight: .medium)
+        }
+        .scaledFont(11)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private var footerText: String {
+        let count = model.issues.count == 1 ? "1 open" : "\(model.issues.count) open"
+        guard let date = model.lastRefreshed else { return count }
+        return "\(count) · \(date.formatted(date: .omitted, time: .shortened))"
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        if model.isShowingRelease, let release = model.latestRelease {
+            ReleaseDetail(model: model, release: release)
+        } else if model.isComposingIssue {
+            NewIssueForm(model: model, close: { model.isComposingIssue = false })
+        } else {
+            issueDetail
+        }
+    }
+
+    @ViewBuilder
+    private var issueDetail: some View {
+        switch model.detail {
+        case .none:
+            MessageView(systemImage: "tray", title: "No issue selected", message: "Pick an issue to read it here.") {
+                EmptyView()
+            }
+        case .loading:
+            ProgressView()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .failed(let message):
+            MessageView(systemImage: "exclamationmark.triangle", title: "Couldn't load this issue", message: message) {
+                Button("Try Again") { model.reloadDetail() }
+            }
+        case .loaded(let detail):
+            // Not keyed by issue: reusing the web view keeps switching issues smooth.
+            IssueFeed(model: model, detail: detail)
+        }
+    }
+}
+
+/// The latest release, pinned above the issue list. Click it to see the notes and files.
+private struct LatestReleaseCard: View {
+    let release: GitHubRelease
+    let isSelected: Bool
+    let update: ReleaseAPKUpdater.Progress?
+
+    private var downloads: Int { release.assets.map(\.downloadCount).reduce(0, +) }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "tag")
+                .scaledFont(13, weight: .medium)
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(release.title)
+                        .scaledFont(13, weight: .semibold)
+                        .lineLimit(1)
+                    ReleaseBadge(text: "Latest", color: .green)
+                }
+                Group {
+                    if let update, update.isRunning {
+                        Text(update.status)
+                    } else {
+                        Text("Released \(GitHubIssueHTML.relative(release.date))\(downloads > 0 ? " · \(downloads.formatted()) downloads" : "")")
+                    }
+                }
+                .scaledFont(11)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.primary.opacity(isSelected ? 0.1 : 0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.primary.opacity(isSelected ? 0 : 0.07))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct ReleaseBadge: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .scaledFont(10, weight: .medium)
+            .foregroundStyle(color.opacity(0.85))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(color.opacity(0.06)))
+            .overlay(Capsule().strokeBorder(color.opacity(0.25)))
+    }
+}
+
+/// A release's notes and files, rendered like issue posts. The notes can be edited in place, and
+/// the latest release has "Update with latest code" (see `ReleaseAPKUpdater`).
+private struct ReleaseDetail: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let release: GitHubRelease
+    @State private var editor: GitHubIssueHTML.PostEditor?
+    @State private var confirmsUpdate = false
+
+    var body: some View {
+        IssueWebView(
+            html: GitHubIssueHTML.page(
+                for: release,
+                isLatest: release.id == model.latestReleaseID,
+                editor: editor,
+                update: model.apkUpdates[release.id]
+            ),
+            issueID: release.id,
+            postCount: 0,
+            insets: NSEdgeInsets(top: 8, left: 0, bottom: 0, right: 0),
+            zoom: model.textScale,
+            onLink: handle
+        )
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: release.id) { editor = nil }
+        .confirmationDialog(
+            "Replace the APK in \(release.tagName)?",
+            isPresented: $confirmsUpdate
+        ) {
+            Button("Build and Replace") { model.updateReleaseAPK(release) }
+        } message: {
+            Text("Builds the latest Quick Search main, signs it with the release key, and replaces app-standard-release.apk on GitHub. Release notes, version and tag stay as they are.")
+        }
+    }
+
+    private func handle(_ link: GitHubIssueHTML.Link) {
+        switch link {
+        case .image(let url, let index):
+            model.viewedImage = .init(url: url, index: index, isFresh: true)
+        case .editDescription:
+            editor = .init(target: .description, text: release.body ?? "")
+        case .saveEdit(let text):
+            save(text)
+        case .cancelEdit:
+            editor = nil
+        case .updateRelease:
+            confirmsUpdate = true
+        case .editComment, .deleteComment:
+            break
+        }
+    }
+
+    private func save(_ text: String) {
+        guard var current = editor, !current.isSaving else { return }
+        current.text = text
+        current.isSaving = true
+        current.error = nil
+        editor = current
+        Task {
+            do {
+                try await model.updateReleaseNotes(release, body: text)
+                editor = nil
+            } catch {
+                editor?.isSaving = false
+                editor?.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct IssueRow: View {
+    let issue: GitHubIssue
+    let isUnread: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(issue.title)
+                .scaledFont(13, weight: isUnread ? .semibold : .medium)
+                .lineLimit(2)
+                .foregroundStyle(.primary)
+
+            HStack(spacing: 5) {
+                Text("#\(issue.number)")
+                Text("·")
+                Text(issue.user.login)
+                Spacer(minLength: 4)
+                if issue.comments > 0 {
+                    Label("\(issue.comments)", systemImage: "bubble.left")
+                        .labelStyle(.titleAndIcon)
+                        .imageScale(.small)
+                }
+                Text(shortAge(issue.createdAt))
+                    .monospacedDigit()
+                if isUnread {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                        .help("New comments")
+                }
+            }
+            .scaledFont(11)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            // Labels only matter while an issue is open.
+            if issue.isOpen, !issue.labels.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(issue.labels) { label in
+                        LabelChip(label: label)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 5)
+    }
+
+    private func shortAge(_ date: Date) -> String {
+        let seconds = Date().timeIntervalSince(date)
+        switch seconds {
+        case ..<3600: return "\(max(1, Int(seconds / 60)))m"
+        case ..<86_400: return "\(Int(seconds / 3600))h"
+        case ..<(86_400 * 30): return "\(Int(seconds / 86_400))d"
+        case ..<(86_400 * 365): return "\(Int(seconds / (86_400 * 30)))mo"
+        default: return "\(Int(seconds / (86_400 * 365)))y"
+        }
+    }
+}
+
+private struct LabelChip: View {
+    let label: GitHubLabel
+    var size: CGFloat = 10
+
+    var body: some View {
+        let color = Color(githubHex: label.color) ?? .secondary
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: size * 0.6, height: size * 0.6)
+            Text(label.name)
+                .scaledFont(size, weight: .medium)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, size * 0.7)
+        .padding(.vertical, size * 0.2)
+        .background(Capsule().fill(color.opacity(0.14)))
+    }
+}
+
+// MARK: - Detail
+
+/// The issue and its comments, rendered from GitHub's HTML, with the issue header floating above
+/// and the comment box below. The web view has to fill the whole pane by itself: next to other
+/// views it makes the split view taller than the window, pushing everything off screen.
+/// Its content insets keep the posts clear of the two floating bars.
+private struct IssueFeed: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let detail: GitHubIssuesModel.Detail
+    /// The pane's width, to line the toolbar badge up with the centred column below it.
+    @State private var paneWidth: CGFloat = 0
+
+    /// Where the posts view, the header's bottom and the comment bar's top are, in window terms:
+    /// the posts get exactly the room the two floating bars cover.
+    @State private var webFrame: CGRect = .zero
+    @State private var headerBottom: CGFloat = 0
+    @State private var composerTop: CGFloat = 0
+    /// The post being edited in place, if any.
+    @State private var editor: GitHubIssueHTML.PostEditor?
+    @State private var commentToDelete: GitHubComment?
+    @State private var actionError: String?
+
+    var body: some View {
+        IssueWebView(
+            html: GitHubIssueHTML.page(for: detail, editor: editor),
+            issueID: detail.issue.id,
+            postCount: detail.comments.count,
+            insets: NSEdgeInsets(
+                top: max(0, headerBottom - webFrame.minY),
+                left: 0,
+                bottom: composerTop > 0 ? max(0, webFrame.maxY - composerTop) : 0,
+                right: 0
+            ),
+            zoom: model.textScale,
+            onLink: handle
+        )
+        // Not the leading edge: the floating sidebar sits there.
+        .ignoresSafeArea(edges: [.top, .bottom])
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { webFrame = $0 }
+        .onChange(of: detail.issue.id) {
+            editor = nil
+            commentToDelete = nil
+        }
+        // Same colour as the header and comment bar, so posts sit on one plain surface.
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { paneWidth = $0 }
+        .overlay(alignment: .top) {
+            IssueHeader(model: model, detail: detail)
+                .id(detail.issue.id)
+                .frame(maxWidth: 860, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 32)
+                // Leaves room for the badge row, which sits in the toolbar.
+                .padding(.top, 15)
+                .padding(.bottom, 12)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { headerBottom = $0 }
+                .ignoresSafeArea(edges: .top)
+        }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 0) {
+                CommentComposer(model: model, issue: detail.issue, participants: detail.participants)
+                    .id(detail.issue.id)
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }) { composerTop = $0 }
+            .ignoresSafeArea(edges: .bottom)
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                IssueStateRow(model: model, detail: detail, leading: 29 + max(0, (paneWidth - 924) / 2))
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        .confirmationDialog(
+            "Delete this comment?",
+            isPresented: Binding(get: { commentToDelete != nil }, set: { if !$0 { commentToDelete = nil } }),
+            presenting: commentToDelete
+        ) { comment in
+            Button("Delete", role: .destructive) {
+                Task {
+                    do {
+                        try await model.deleteComment(comment, on: detail.issue)
+                    } catch {
+                        actionError = error.localizedDescription
+                    }
+                }
+            }
+        } message: { comment in
+            Text("\(comment.user.login)'s comment will be deleted on GitHub. This can't be undone.")
+        }
+        .alert(
+            "Couldn't delete the comment",
+            isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })
+        ) {
+            Button("OK") { actionError = nil }
+        } message: {
+            Text(actionError ?? "")
+        }
+    }
+
+    private func save(_ text: String) {
+        guard var current = editor, !current.isSaving else { return }
+        current.text = text
+        current.isSaving = true
+        current.error = nil
+        editor = current
+        let issue = detail.issue
+        let target = current.target
+        let comment: GitHubComment? = if case .comment(let id) = target {
+            detail.comments.first { $0.id == id }
+        } else {
+            nil
+        }
+        Task {
+            do {
+                if let comment {
+                    try await model.updateComment(comment, on: issue, body: text)
+                } else {
+                    try await model.updateDescription(text, on: issue)
+                }
+                editor = nil
+            } catch {
+                editor?.isSaving = false
+                editor?.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func handle(_ link: GitHubIssueHTML.Link) {
+        switch link {
+        case .image(let url, let index):
+            model.viewedImage = GitHubIssuesModel.ViewedImage(url: url, index: index)
+        case .editDescription:
+            editor = .init(target: .description, text: detail.body.body ?? "")
+        case .editComment(let id):
+            guard let comment = detail.comments.first(where: { $0.id == id }) else { return }
+            editor = .init(target: .comment(id: id), text: comment.body ?? "")
+        case .saveEdit(let text):
+            save(text)
+        case .cancelEdit:
+            editor = nil
+        case .deleteComment(let id):
+            commentToDelete = detail.comments.first { $0.id == id }
+        case .updateRelease:
+            break
+        }
+    }
+}
+
+/// An attached image shown large over the window. Click outside it, press Esc, or use × to close.
+private struct ImageViewer: View {
+    let image: GitHubIssuesModel.ViewedImage
+    let close: () -> Void
+    /// GitHub's signed image links expire after a few minutes. On a failed load this gets a fresh
+    /// link (once) by reloading the issue, and the viewer shows the image again.
+    let refresh: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.82)
+                .ignoresSafeArea()
+                .onTapGesture(perform: close)
+
+            AsyncImage(url: image.url) { phase in
+                switch phase {
+                case .success(let image):
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .shadow(radius: 24)
+                case .failure where !image.isFresh:
+                    ProgressView().controlSize(.large).tint(.white)
+                        .onAppear(perform: refresh)
+                case .failure:
+                    Label("Couldn't load the image", systemImage: "photo")
+                        .foregroundStyle(.white.opacity(0.8))
+                default:
+                    ProgressView().controlSize(.large).tint(.white)
+                }
+            }
+            .id(image.url)
+            .padding(.horizontal, 60)
+            .padding(.vertical, 56)
+        }
+        .overlay(alignment: .topTrailing) {
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .scaledFont(13, weight: .bold)
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(.white.opacity(0.18)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .help("Close (Esc)")
+            .padding(.top, 60)
+            .padding(.trailing, 20)
+        }
+        .transition(.opacity)
+    }
+}
+
+/// Shows the issue's posts with page JavaScript off. The page's own action and image links
+/// go to `onLink`; every other link opens in the default browser.
+private struct IssueWebView: NSViewRepresentable {
+    let html: String
+    let issueID: Int
+    let postCount: Int
+    let insets: NSEdgeInsets
+    let zoom: CGFloat
+    let onLink: (GitHubIssueHTML.Link) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
+        webView.setValue(false, forKey: "drawsBackground")
+        // Set explicitly so WebKit doesn't add its own room for the toolbar on top of the page padding.
+        webView.obscuredContentInsets = NSEdgeInsetsZero
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        // Room for the floating header and comment bar is page padding, not an obscured inset:
+        // an inset makes macOS draw an edge line, and padding lets posts scroll under the blur.
+        let coordinator = context.coordinator
+        coordinator.onLink = onLink
+        if webView.pageZoom != zoom { webView.pageZoom = zoom }
+        if coordinator.topPadding != insets.top || coordinator.bottomPadding != insets.bottom || coordinator.zoom != zoom {
+            coordinator.topPadding = insets.top
+            coordinator.bottomPadding = insets.bottom
+            coordinator.zoom = zoom
+            coordinator.applyPadding(to: webView)
+        }
+        guard coordinator.loadedHTML != html else { return }
+        // A new comment on the same issue: jump to it once the page reloads.
+        coordinator.scrollsToEndOnLoad = coordinator.issueID == issueID && postCount > coordinator.postCount
+        let isSameIssue = coordinator.issueID == issueID
+        coordinator.loadedHTML = html
+        coordinator.issueID = issueID
+        coordinator.postCount = postCount
+        // The page starts with the header's room already in it, so the posts don't jump after loading.
+        let padded = html.replacingOccurrences(
+            of: "</head>",
+            with: "<style>body { \(coordinator.layoutCSS) }</style></head>"
+        )
+        let load = { webView.loadHTMLString(padded, baseURL: URL(string: "https://github.com/")) }
+        guard isSameIssue, !coordinator.scrollsToEndOnLoad else {
+            load()
+            return
+        }
+        // Same issue, new content (an edit, a deletion): keep the reader where they were.
+        webView.evaluateJavaScript("window.scrollY", in: nil, in: .defaultClient) { result in
+            coordinator.restoreScrollY = (try? result.get()) as? Double
+            load()
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var loadedHTML: String?
+        var issueID: Int?
+        var postCount = 0
+        var scrollsToEndOnLoad = false
+        var onLink: ((GitHubIssueHTML.Link) -> Void)?
+        var restoreScrollY: Double?
+        var topPadding: CGFloat = 0
+        var bottomPadding: CGFloat = 0
+        var zoom: CGFloat = 1
+
+        /// Page zoom scales CSS pixels, so the page's room for the bars, side margins and column
+        /// width are divided by it to stay lined up with the (unzoomed) header and comment bar.
+        var layoutCSS: String {
+            func px(_ points: CGFloat) -> String { String(format: "%.2fpx", points / zoom) }
+            return "padding: \(px(topPadding + 4)) \(px(32)) \(px(bottomPadding + 20)); max-width: \(px(924));"
+        }
+
+        /// Runs in the app's own script world, which works with page JavaScript off.
+        func applyPadding(to webView: WKWebView) {
+            let script = "document.body && (document.body.style.cssText = '\(layoutCSS)')"
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            // The page's own links (including the inline editor's form submit) stay in the app.
+            if let url = navigationAction.request.url, let link = GitHubIssueHTML.Link(url) {
+                onLink?(link)
+                decisionHandler(.cancel)
+                return
+            }
+            if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                NSWorkspace.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            applyPadding(to: webView)
+            if let y = restoreScrollY {
+                restoreScrollY = nil
+                webView.evaluateJavaScript("window.scrollTo(0, \(y))", in: nil, in: .defaultClient) { _ in }
+            }
+            guard scrollsToEndOnLoad else { return }
+            scrollsToEndOnLoad = false
+            // Runs in the app's own script world, which works with page JavaScript off.
+            webView.evaluateJavaScript(
+                "window.scrollTo(0, document.body.scrollHeight)", in: nil, in: .defaultClient
+            ) { _ in }
+        }
+    }
+}
+
+private struct Avatar: View {
+    let user: GitHubUser
+    let size: CGFloat
+
+    var body: some View {
+        AsyncImage(url: user.avatarURL.flatMap { URL(string: $0.absoluteString + "&s=\(Int(size * 2))") }) { image in
+            image.resizable()
+        } placeholder: {
+            Color.secondary.opacity(0.2)
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+    }
+}
+
+/// [Open ▾] #12 · someone opened 2 days ago — shown in the toolbar so the badge can be clicked.
+private struct IssueStateRow: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let detail: GitHubIssuesModel.Detail
+    /// Lines the badge up with the title below it.
+    let leading: CGFloat
+
+    var body: some View {
+        HStack(spacing: 8) {
+            IssueStateMenu(model: model, detail: detail)
+            Text("#\(detail.issue.number)")
+                .scaledFont(12, weight: .medium)
+                .foregroundStyle(.secondary)
+            Text("·")
+                .foregroundStyle(.tertiary)
+            Text("\(detail.issue.user.login) opened \(GitHubIssueHTML.relative(detail.issue.createdAt))")
+                .scaledFont(12)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.leading, leading)
+    }
+}
+
+/// A menu item that runs a closure.
+private final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(_ title: String, symbol: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    @objc private func run() { handler() }
+}
+
+/// The Open / Closed badge. Clicking it closes the issue as done or not planned, or reopens it.
+private struct IssueStateMenu: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let detail: GitHubIssuesModel.Detail
+    @State private var isSaving = false
+    @State private var error: String?
+
+    private var isNotPlanned: Bool { !detail.isOpen && detail.body.stateReason == "not_planned" }
+
+    private var title: String {
+        detail.isOpen ? "Open" : (isNotPlanned ? "Not Planned" : "Closed")
+    }
+
+    private var color: Color {
+        if detail.isOpen { return Color(red: 0.12, green: 0.53, blue: 0.24) }
+        return isNotPlanned ? Color(white: 0.45) : Color(red: 0.51, green: 0.31, blue: 0.87)
+    }
+
+    var body: some View {
+        Button(action: showMenu) {
+            HStack(spacing: 4) {
+                if isSaving {
+                    ProgressView().controlSize(.mini).tint(.white)
+                }
+                Text(title)
+                    .scaledFont(11, weight: .semibold)
+                Image(systemName: "chevron.down")
+                    .scaledFont(8, weight: .bold)
+                    .opacity(0.8)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(color))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(isSaving)
+        .help(detail.isOpen ? "Close this issue" : "Reopen or change how it was closed")
+        .alert("Couldn't change the issue", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private func showMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        if !detail.isOpen {
+            menu.addItem(ClosureMenuItem("Reopen", symbol: "arrow.uturn.backward.circle") {
+                change(open: true, reason: nil)
+            })
+            menu.addItem(.separator())
+        }
+        let doneCurrent = !detail.isOpen && !isNotPlanned
+        let done = ClosureMenuItem("Done", symbol: "checkmark.circle") { change(open: false, reason: "completed") }
+        done.state = doneCurrent ? .on : .off
+        done.isEnabled = !doneCurrent
+        menu.addItem(done)
+        let notPlanned = ClosureMenuItem("Not Planned", symbol: "nosign") { change(open: false, reason: "not_planned") }
+        notPlanned.state = isNotPlanned ? .on : .off
+        notPlanned.isEnabled = !isNotPlanned
+        menu.addItem(notPlanned)
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    private func change(open: Bool, reason: String?) {
+        isSaving = true
+        Task {
+            do {
+                try await model.setState(open: open, reason: reason, on: detail.issue)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isSaving = false
+        }
+    }
+}
+
+private struct IssueHeader: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let detail: GitHubIssuesModel.Detail
+    @State private var isEditingTitle = false
+    @State private var titleDraft = ""
+    @State private var isSavingTitle = false
+    @State private var titleError: String?
+    @FocusState private var titleFocused: Bool
+
+    private var issue: GitHubIssue { detail.issue }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // The badge row lives in the toolbar (IssueFeed); this keeps its space.
+            Color.clear.frame(height: 20)
+
+            if isEditingTitle {
+                titleEditor
+            } else {
+                Text(issue.title)
+                    .scaledFont(20, weight: .semibold)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentShape(Rectangle())
+                    .onTapGesture { startEditingTitle() }
+                    .help("Click to edit the title")
+            }
+
+            if detail.isOpen {
+                LabelToggleRow(model: model, issue: issue)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 0)
+    }
+
+
+    private var titleEditor: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                TextField("Title", text: $titleDraft)
+                    .textFieldStyle(.plain)
+                    .scaledFont(20, weight: .semibold)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor.opacity(0.6)))
+                    .focused($titleFocused)
+                    .disabled(isSavingTitle)
+                    .onSubmit(saveTitle)
+                    .onExitCommand(perform: cancelEditingTitle)
+                if isSavingTitle {
+                    ProgressView().controlSize(.small)
+                }
+                Button(action: saveTitle) {
+                    Image(systemName: "checkmark")
+                        .scaledFont(12, weight: .bold)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.accentColor))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .help("Save title (Return)")
+                .disabled(isSavingTitle || titleDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button(action: cancelEditingTitle) {
+                    Image(systemName: "xmark")
+                        .scaledFont(12, weight: .bold)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.primary.opacity(0.1)))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Cancel (Esc)")
+                .disabled(isSavingTitle)
+            }
+            if let titleError {
+                Text(titleError)
+                    .scaledFont(11)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func startEditingTitle() {
+        titleDraft = issue.title
+        titleError = nil
+        isEditingTitle = true
+        titleFocused = true
+    }
+
+    private func cancelEditingTitle() {
+        isEditingTitle = false
+        titleError = nil
+    }
+
+    private func saveTitle() {
+        let title = titleDraft.trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty, !isSavingTitle else { return }
+        guard title != issue.title else {
+            cancelEditingTitle()
+            return
+        }
+        isSavingTitle = true
+        titleError = nil
+        Task {
+            do {
+                try await model.updateTitle(title, on: issue)
+                isEditingTitle = false
+            } catch {
+                titleError = error.localizedDescription
+            }
+            isSavingTitle = false
+        }
+    }
+}
+
+/// Every repository label, in two fixed groups (each wraps when the pane is narrow). Tap a label
+/// to add it to the issue or remove it; changes save together shortly after the last tap.
+private struct LabelToggleRow: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let issue: GitHubIssue
+
+    /// Labels picked but not saved yet; nil when nothing is pending.
+    @State private var draft: Set<String>?
+    @State private var draftIssue: GitHubIssue?
+    @State private var saveTask: Task<Void, Never>?
+    @State private var isSaving = false
+    @State private var error: String?
+
+    /// How long to wait after the last tap before saving, so several changes go in one request.
+    private static let saveDelay: Duration = .seconds(1.5)
+
+    private var selectedNames: Set<String> { draft ?? Set(issue.labels.map(\.name)) }
+
+    /// Repository labels, plus any on the issue that the repository list doesn't have.
+    private var labels: [GitHubLabel] {
+        let known = Set(model.availableLabels.map(\.name))
+        return model.availableLabels + issue.labels.filter { !known.contains($0.name) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if model.availableLabels.isEmpty, model.labelsError == nil {
+                ProgressView().controlSize(.mini)
+            }
+            LabelChipGrid(labels: labels, selected: selectedNames) { label, isOn in
+                toggle(label, isOn: isOn)
+            }
+            if isSaving {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("Saving labels…")
+                        .scaledFont(11)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let error {
+                Text(error)
+                    .scaledFont(11)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+            }
+        }
+        .task { await model.loadLabelsIfNeeded() }
+        // Don't lose pending changes when switching issues or closing the window.
+        .onChange(of: issue.id) { saveNow() }
+        .onDisappear { saveNow() }
+    }
+
+    private func toggle(_ label: GitHubLabel, isOn: Bool) {
+        var names = selectedNames
+        if isOn { names.remove(label.name) } else { names.insert(label.name) }
+        draft = names
+        draftIssue = issue
+        error = nil
+        saveTask?.cancel()
+        saveTask = Task {
+            try? await Task.sleep(for: Self.saveDelay)
+            guard !Task.isCancelled else { return }
+            saveNow()
+        }
+    }
+
+    private func saveNow() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard let names = draft, let target = draftIssue else { return }
+        draft = nil
+        draftIssue = nil
+        guard names != Set(target.labels.map(\.name)) else { return }
+        let ordered = labels.map(\.name).filter { names.contains($0) }
+        isSaving = true
+        Task {
+            do {
+                try await model.setLabels(ordered, on: target)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isSaving = false
+        }
+    }
+}
+
+/// Every label as a tap-to-toggle chip: kinds of issue on the first line, status labels on the second.
+private struct LabelChipGrid: View {
+    let labels: [GitHubLabel]
+    let selected: Set<String>
+    let toggle: (GitHubLabel, _ isOn: Bool) -> Void
+
+    /// Kinds of issue first; status labels second. Labels not listed go at the end of the second group.
+    private static let firstGroup = ["feature", "enhancement", "bug", "question", "other"]
+    private static let secondGroup = ["pending-release", "agent-ready", "evidence required / invalid", "low-priority"]
+
+    private var groups: [[GitHubLabel]] {
+        func ordered(_ names: [String]) -> [GitHubLabel] {
+            names.compactMap { name in labels.first { $0.name.lowercased() == name } }
+        }
+        let listed = Set(Self.firstGroup + Self.secondGroup)
+        let rest = labels.filter { !listed.contains($0.name.lowercased()) }
+        return [ordered(Self.firstGroup), ordered(Self.secondGroup) + rest].filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                FlowLayout(spacing: 6) {
+                    ForEach(group) { label in
+                        let isOn = selected.contains(label.name)
+                        Button {
+                            toggle(label, isOn)
+                        } label: {
+                            LabelToggleChip(label: label, isOn: isOn, isSaving: false)
+                        }
+                        .buttonStyle(.plain)
+                        .help(isOn ? "Remove \(label.name)" : "Add \(label.name)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A new issue in the detail pane. Nothing reaches GitHub until you press Create.
+private struct NewIssueForm: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let close: () -> Void
+
+    @State private var title = ""
+    @State private var description = ""
+    @State private var labels: Set<String> = []
+    @State private var isCreating = false
+    @State private var error: String?
+    @FocusState private var titleFocused: Bool
+
+    /// Kind labels and the title prefix each one adds.
+    private static let prefixes: [(label: String, prefix: String)] = [
+        ("feature", "[Feature]"),
+        ("enhancement", "[Enhancement]"),
+        ("bug", "[Bug]"),
+        ("question", "[Question]"),
+        ("other", "[Other]"),
+    ]
+
+    private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// The title without a kind prefix, if it has one.
+    private var titleWithoutPrefix: String {
+        for (_, prefix) in Self.prefixes where trimmedTitle.lowercased().hasPrefix(prefix.lowercased()) {
+            return String(trimmedTitle.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return trimmedTitle
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("New Issue")
+                    .scaledFont(12, weight: .semibold)
+                    .foregroundStyle(.secondary)
+
+                TextField("Title", text: $title)
+                    .textFieldStyle(.plain)
+                    .scaledFont(20, weight: .semibold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(titleFocused ? 0.22 : 0.08)))
+                    .focused($titleFocused)
+
+                if model.availableLabels.isEmpty, model.labelsError == nil {
+                    ProgressView().controlSize(.mini)
+                }
+                LabelChipGrid(labels: model.availableLabels, selected: labels, toggle: toggle)
+
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $description)
+                        .scaledFont(13)
+                        .scrollContentBackground(.hidden)
+                        .scrollIndicators(.never)
+                    if description.isEmpty {
+                        Text("Description")
+                            .scaledFont(13)
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(minHeight: 220)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.08)))
+
+                HStack(spacing: 8) {
+                    if let error {
+                        Text(error)
+                            .scaledFont(11)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    if isCreating {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("Cancel", action: close)
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isCreating)
+                    Button("Create Issue", action: create)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(titleWithoutPrefix.isEmpty || isCreating)
+                }
+            }
+            .frame(maxWidth: 860, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 32)
+            .padding(.vertical, 16)
+        }
+        .scrollIndicators(.never)
+        .task { await model.loadLabelsIfNeeded() }
+        .onAppear { titleFocused = true }
+    }
+
+    /// Picking a kind label puts its prefix on the title, e.g. "[Feature] ...".
+    private func toggle(_ label: GitHubLabel, isOn: Bool) {
+        if isOn { labels.remove(label.name) } else { labels.insert(label.name) }
+        let rest = titleWithoutPrefix
+        if let kind = Self.prefixes.first(where: { kind in labels.contains { $0.lowercased() == kind.label } }) {
+            title = rest.isEmpty ? "\(kind.prefix) " : "\(kind.prefix) \(rest)"
+        } else {
+            title = rest
+        }
+    }
+
+    private func create() {
+        guard !titleWithoutPrefix.isEmpty, !isCreating else { return }
+        isCreating = true
+        error = nil
+        let ordered = model.availableLabels.map(\.name).filter { labels.contains($0) }
+        Task {
+            do {
+                try await model.createIssue(title: trimmedTitle, body: description, labels: ordered)
+                close()
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isCreating = false
+        }
+    }
+}
+
+/// Lays children out left to right, starting a new line when the next one doesn't fit.
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(subviews, width: proposal.width ?? .infinity)
+        let width = rows.map { $0.width }.max() ?? 0
+        let height = rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in arrange(subviews, width: bounds.width) {
+            var x = bounds.minX
+            for index in row.indices {
+                let size = subviews[index].sizeThatFits(.unspecified)
+                subviews[index].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: .unspecified)
+                x += size.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private struct Row {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> [Row] {
+        var rows: [Row] = []
+        var row = Row()
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            let needed = row.indices.isEmpty ? size.width : row.width + spacing + size.width
+            if needed > width, !row.indices.isEmpty {
+                rows.append(row)
+                row = Row()
+            }
+            row.width = row.indices.isEmpty ? size.width : row.width + spacing + size.width
+            row.height = max(row.height, size.height)
+            row.indices.append(index)
+        }
+        if !row.indices.isEmpty { rows.append(row) }
+        return rows
+    }
+}
+
+private struct LabelToggleChip: View {
+    let label: GitHubLabel
+    let isOn: Bool
+    let isSaving: Bool
+
+    var body: some View {
+        let color = Color(githubHex: label.color) ?? .secondary
+        HStack(spacing: 5) {
+            if isSaving {
+                ProgressView().controlSize(.mini).frame(width: 7, height: 7)
+            } else if isOn {
+                Image(systemName: "checkmark")
+                    .scaledFont(8, weight: .heavy)
+                    .foregroundStyle(color)
+            } else {
+                Circle().fill(color.opacity(0.5)).frame(width: 7, height: 7)
+            }
+            Text(label.name)
+                .scaledFont(11, weight: isOn ? .semibold : .medium)
+                .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(isOn ? color.opacity(0.22) : Color.clear))
+        .overlay(Capsule().strokeBorder(isOn ? color.opacity(0.7) : Color.primary.opacity(0.14)))
+        .contentShape(Capsule())
+    }
+}
+
+/// Comment box. Typing "@" suggests people from the thread; click one (or press Tab) to insert it.
+private struct CommentComposer: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let issue: GitHubIssue
+    let participants: [GitHubUser]
+
+    @State private var text = ""
+    @State private var isPosting = false
+    @State private var error: String?
+    @State private var textHeight: CGFloat = 0
+    @FocusState private var isFocused: Bool
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// The "@partial" word at the end of the text, if you're typing one.
+    private var mention: (start: String.Index, query: String)? {
+        let start = text.lastIndex(where: { $0.isWhitespace }).map { text.index(after: $0) } ?? text.startIndex
+        let word = text[start...]
+        guard word.hasPrefix("@") else { return nil }
+        return (start, String(word.dropFirst()).lowercased())
+    }
+
+    private var suggestions: [GitHubUser] {
+        guard let mention else { return [] }
+        return Array(participants.filter { user in
+            let login = user.login.lowercased()
+            return login != mention.query && (mention.query.isEmpty || login.hasPrefix(mention.query))
+        }.prefix(6))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !suggestions.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(suggestions, id: \.login) { user in
+                        Button {
+                            insert(user)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Avatar(user: user, size: 16)
+                                Text("@\(user.login)")
+                                    .scaledFont(12, weight: .medium)
+                            }
+                            .padding(.leading, 4)
+                            .padding(.trailing, 9)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.primary.opacity(0.07)))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 8) {
+                ZStack(alignment: .topLeading) {
+                    // Invisible copy of the text sizes the box, so it grows with what you type.
+                    Text(text.isEmpty ? " " : text + " ")
+                        .scaledFont(13)
+                        .padding(.horizontal, 5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .hidden()
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { textHeight = $0 }
+                    TextEditor(text: $text)
+                        .scaledFont(13)
+                        .scrollContentBackground(.hidden)
+                        .scrollIndicators(.never)
+                        .focused($isFocused)
+                        .disabled(isPosting)
+                        .onKeyPress(.tab) {
+                            guard let first = suggestions.first else { return .ignored }
+                            insert(first)
+                            return .handled
+                        }
+                    if text.isEmpty {
+                        Text("Write a comment… Type @ to mention someone")
+                            .scaledFont(13)
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                // Three lines to start, growing with the text up to about eight.
+                .frame(height: min(max(textHeight, 50), 140), alignment: .topLeading)
+                .padding(.vertical, 6)
+
+                Button(action: post) {
+                    ZStack {
+                        Circle()
+                            .fill(trimmed.isEmpty ? Color.primary.opacity(0.1) : Color.accentColor)
+                        if isPosting {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .scaledFont(12, weight: .bold)
+                                .foregroundStyle(trimmed.isEmpty ? Color.secondary : Color.white)
+                        }
+                    }
+                    .frame(width: 26, height: 26)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(trimmed.isEmpty || isPosting)
+                .help("Comment (⌘↩)")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 5)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 17, style: .continuous).fill(Color.primary.opacity(0.05)))
+            .overlay(
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(isFocused ? 0.2 : 0.08))
+            )
+            .contentShape(Rectangle())
+            .onTapGesture { isFocused = true }
+
+            if let error {
+                Text(error)
+                    .scaledFont(11)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .padding(.leading, 12)
+            }
+        }
+        .frame(maxWidth: 860)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 32)
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+    }
+
+    private func insert(_ user: GitHubUser) {
+        guard let mention else { return }
+        text = String(text[..<mention.start]) + "@\(user.login) "
+        isFocused = true
+    }
+
+    private func post() {
+        let body = trimmed
+        guard !body.isEmpty, !isPosting else { return }
+        isPosting = true
+        error = nil
+        Task {
+            do {
+                try await model.postComment(body, on: issue)
+                text = ""
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isPosting = false
+        }
+    }
+}
+
+private struct MessageView<Action: View>: View {
+    let systemImage: String
+    let title: String
+    let message: String
+    @ViewBuilder let action: () -> Action
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .scaledFont(26, weight: .light)
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .scaledFont(13, weight: .semibold)
+            Text(message)
+                .scaledFont(12)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+                .frame(maxWidth: 320)
+            action()
+                .controlSize(.small)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Makes the sidebar list's scroller the thin overlay kind that hides when idle, and turns off the
+/// list's bright accent selection highlight (rows draw a grey one themselves).
+/// Place it inside the list so it can find the list's scroll view.
+private struct SubtleScrollers: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { ScrollerStyler() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class ScrollerStyler: NSView {
+        private var observer: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+            if observer == nil {
+                // The system resets the style when the "Show scroll bars" setting or the mouse changes.
+                observer = NotificationCenter.default.addObserver(
+                    forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    DispatchQueue.main.async { self?.apply() }
+                }
+            }
+        }
+
+        deinit {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        private func apply() {
+            guard let scrollView = enclosingScrollView else { return }
+            scrollView.scrollerStyle = .overlay
+            scrollView.autohidesScrollers = true
+            scrollView.verticalScroller?.controlSize = .small
+            (scrollView.documentView as? NSTableView)?.selectionHighlightStyle = .none
+        }
+    }
+}
+
+private extension Color {
+    init?(githubHex hex: String) {
+        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
+        self.init(
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255
+        )
+    }
+}

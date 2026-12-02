@@ -44,6 +44,8 @@ struct SettingsDetail: View {
             ScreenCaptureSettingsView(bootstrapper: bootstrapper)
         case "window-shortcuts":
             WindowShortcutsSettingsView(bootstrapper: bootstrapper)
+        case "github-issues":
+            GitHubIssuesSettingsView(bootstrapper: bootstrapper)
         case "miscellaneous":
             MiscellaneousSettingsView(bootstrapper: bootstrapper)
         default:

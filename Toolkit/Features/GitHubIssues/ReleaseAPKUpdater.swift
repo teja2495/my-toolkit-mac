@@ -1,0 +1,160 @@
+import Foundation
+
+/// "Update with latest code" on a release: builds Quick Search's latest `main`, signs the APK with
+/// the release key, and replaces the release's `app-standard-release.apk`. Same steps as the
+/// `github-release` skill's APK refresh, without touching notes, version, tags or issues.
+///
+/// The build runs in a temporary git worktree of origin/main, so your quick-search checkout
+/// (and any uncommitted work in it) is left alone. The full log goes to
+/// ~/Library/Logs/Toolkit/release-apk-update.log.
+enum ReleaseAPKUpdater {
+    struct Progress: Equatable {
+        var status: String
+        var isRunning: Bool
+        var error: String?
+    }
+
+    static let logURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/Toolkit/release-apk-update.log")
+
+    /// Runs the script for `tag` (e.g. "v5.2"), reporting each step on the main actor.
+    @MainActor
+    static func run(tag: String, report: @escaping @MainActor (Progress) -> Void) async {
+        try? FileManager.default.createDirectory(
+            at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        let log = try? FileHandle(forWritingTo: logURL)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", script, "release-apk-update", tag]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+
+        var lastLines: [String] = []
+        var pending = ""
+        var failure: String?
+        var done: String?
+
+        let lines = AsyncStream<String> { continuation in
+            output.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    continuation.finish()
+                    handle.readabilityHandler = nil
+                    return
+                }
+                log?.write(data)
+                continuation.yield(String(decoding: data, as: UTF8.self))
+            }
+        }
+
+        do {
+            try process.run()
+        } catch {
+            report(.init(status: "", isRunning: false, error: "Couldn't start the build: \(error.localizedDescription)"))
+            return
+        }
+
+        for await chunk in lines {
+            pending += chunk
+            while let newline = pending.firstIndex(of: "\n") {
+                let line = String(pending[..<newline])
+                pending = String(pending[pending.index(after: newline)...])
+                if line.hasPrefix("STEP ") {
+                    report(.init(status: String(line.dropFirst(5)), isRunning: true))
+                } else if line.hasPrefix("ERROR ") {
+                    failure = String(line.dropFirst(6))
+                } else if line.hasPrefix("DONE ") {
+                    done = String(line.dropFirst(5))
+                } else if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    lastLines = Array((lastLines + [line]).suffix(4))
+                }
+            }
+        }
+        process.waitUntilExit()
+        try? log?.close()
+
+        if process.terminationStatus == 0, let done {
+            report(.init(status: "APK replaced with a build of main @ \(done)", isRunning: false))
+        } else {
+            let detail = failure ?? (lastLines.isEmpty ? "The build failed." : lastLines.joined(separator: " "))
+            report(.init(status: "", isRunning: false, error: "\(detail) Full log: ~/Library/Logs/Toolkit/release-apk-update.log"))
+        }
+    }
+
+    /// `$1` is the release tag. Lines starting with STEP / ERROR / DONE drive the UI.
+    private static let script = #"""
+    set -euo pipefail
+    TAG="$1"
+    REPO="teja2495/quick-search"
+    SRC="$HOME/Projects/quick-search"
+    APK_NAME="app-standard-release.apk"
+    RELEASE_DIGEST="2149d96b24b9f51467893c9bbc859d6c1833607e0a326e431af8e023ae075b8a"
+    export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+    if [ -z "${JAVA_HOME:-}" ]; then
+      JAVA_HOME="$(/usr/libexec/java_home 2>/dev/null || true)"
+      [ -n "$JAVA_HOME" ] || JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+      export JAVA_HOME
+    fi
+
+    fail() { echo "ERROR $1"; exit 1; }
+
+    [ -d "$SRC/.git" ] || fail "Quick Search isn't checked out at $SRC."
+    KEYSTORE="$SRC/app/my-upload-key.keystore"
+    [ -f "$KEYSTORE" ] || fail "The release keystore is missing ($KEYSTORE)."
+    PROPS="$HOME/.gradle/gradle.properties"
+    QS_KS_PASS="$(grep '^MYAPP_UPLOAD_STORE_PASSWORD=' "$PROPS" 2>/dev/null | cut -d= -f2- || true)"
+    QS_KEY_PASS="$(grep '^MYAPP_UPLOAD_KEY_PASSWORD=' "$PROPS" 2>/dev/null | cut -d= -f2- || true)"
+    [ -n "$QS_KS_PASS" ] && [ -n "$QS_KEY_PASS" ] || fail "The release key passwords aren't in ~/.gradle/gradle.properties."
+    export QS_KS_PASS QS_KEY_PASS
+    BT="$(ls -d "$HOME/Library/Android/sdk/build-tools/"* 2>/dev/null | sort -V | tail -1)"
+    [ -x "$BT/apksigner" ] || fail "apksigner wasn't found in the Android SDK build-tools."
+    command -v gh >/dev/null || fail "GitHub CLI (gh) isn't installed."
+
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/qs-release-apk.XXXXXX")"
+    cleanup() {
+      git -C "$SRC" worktree remove --force "$WORK/src" >/dev/null 2>&1 || true
+      rm -rf "$WORK"
+    }
+    trap cleanup EXIT
+
+    echo "STEP Fetching the latest main…"
+    git -C "$SRC" fetch --quiet origin main || fail "Couldn't fetch origin/main."
+    git -C "$SRC" worktree add --quiet --detach "$WORK/src" origin/main || fail "Couldn't check out origin/main."
+    COMMIT="$(git -C "$WORK/src" rev-parse --short HEAD)"
+
+    VERSION="$(grep -E 'versionName *= *"' "$WORK/src/app/build.gradle.kts" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+    [ "v$VERSION" = "$TAG" ] || fail "main is at version $VERSION, not ${TAG#v}, so its build doesn't belong in $TAG."
+    cp "$SRC/local.properties" "$WORK/src/local.properties" 2>/dev/null || true
+
+    echo "STEP Building the release APK from main @ $COMMIT (takes a few minutes)…"
+    cd "$WORK/src"
+    ./gradlew --quiet --console=plain assembleStandardRelease || fail "The Gradle build failed."
+    APK="$WORK/src/app/build/outputs/apk/standard/release/$APK_NAME"
+    [ -f "$APK" ] || fail "The build didn't produce $APK_NAME."
+
+    # Gradle's release build is signed with the debug key; re-sign with the release key.
+    echo "STEP Signing with the release key…"
+    "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias my-key-alias \
+      --ks-pass env:QS_KS_PASS --key-pass env:QS_KEY_PASS \
+      --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false "$APK" \
+      || fail "Signing failed."
+    rm -f "$APK.idsig"
+    DIGEST="$("$BT/apksigner" verify --print-certs "$APK" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
+    [ "$DIGEST" = "$RELEASE_DIGEST" ] || fail "The APK isn't signed with the release key, so it wasn't uploaded."
+
+    echo "STEP Uploading to $TAG…"
+    gh release upload "$TAG" "$APK" --repo "$REPO" --clobber || fail "Uploading to GitHub failed."
+
+    echo "STEP Checking the uploaded APK…"
+    mkdir -p "$WORK/check"
+    gh release download "$TAG" --repo "$REPO" -p "$APK_NAME" -D "$WORK/check" || fail "Couldn't download the uploaded APK to check it."
+    UPLOADED="$("$BT/apksigner" verify --print-certs "$WORK/check/$APK_NAME" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
+    [ "$UPLOADED" = "$RELEASE_DIGEST" ] || fail "The uploaded APK isn't release-signed. Check $TAG on GitHub."
+
+    echo "DONE $COMMIT"
+    """#
+}
