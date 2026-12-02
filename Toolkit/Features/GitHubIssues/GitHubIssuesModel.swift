@@ -31,6 +31,13 @@ final class GitHubIssuesModel: ObservableObject {
 
     static let closedLimit = 10
 
+    /// Open issues with these labels are parked in the sidebar's Other section.
+    static let otherLabels: Set<String> = ["pending-release", "evidence required / invalid", "low-priority"]
+
+    static func isOther(_ issue: GitHubIssue) -> Bool {
+        issue.labels.contains { otherLabels.contains($0.name.lowercased()) }
+    }
+
     /// Open Quick Search issues that pass the label filter.
     @Published private(set) var issues: [GitHubIssue] = []
     @Published private(set) var unreadKeys: Set<String> = []
@@ -200,7 +207,8 @@ final class GitHubIssuesModel: ObservableObject {
                 let api = try await self.client()
                 let filter = self.filter
                 let found = try await api.issues(state: "open", maxPages: 5)
-                    .filter { filter.matches($0) }
+                    // The Other section's labels always show there, even if Settings hides them.
+                    .filter { filter.matches($0) || Self.isOther($0) }
                     .sorted { $0.createdAt > $1.createdAt }
                 guard !Task.isCancelled else { return }
                 self.issues = found
@@ -433,7 +441,7 @@ final class GitHubIssuesModel: ObservableObject {
 
     private func client() async throws -> GitHubIssuesAPI {
         if let api { return api }
-        let api = GitHubIssuesAPI(token: GitHubIssuesMock.isEnabled ? "" : try await GitHubCLI.token()) // TEMPORARY mock check
+        let api = GitHubIssuesAPI(token: try await GitHubCLI.token())
         viewerLogin = try await api.currentUser().login
         self.api = api
         return api

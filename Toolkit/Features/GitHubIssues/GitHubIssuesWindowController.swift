@@ -159,6 +159,7 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
 private struct GitHubIssuesView: View {
     @ObservedObject var model: GitHubIssuesModel
     @State private var columnVisibility = NavigationSplitViewVisibility.all
+    @AppStorage("githubIssues.showsOther") private var showsOther = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -192,59 +193,71 @@ private struct GitHubIssuesView: View {
         }
     }
 
-    @ViewBuilder
     private var sidebar: some View {
-        openList
-            .safeAreaInset(edge: .top, spacing: 0) {
-                sidebarHeader
-            }
+        // The header sits above the list (not over it), so issues never scroll under it.
+        VStack(spacing: 0) {
+            sidebarHeader
+                .padding(.horizontal, 10)
+            openList
+        }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 footer
             }
     }
 
+    /// Title, latest release line and compose button; clicking the title or the release line
+    /// shows the release page.
     private var sidebarHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                HStack(spacing: 7) {
+        HStack(alignment: .center) {
+            Button {
+                model.showLatestRelease()
+            } label: {
+                HStack(alignment: .center, spacing: 9) {
                     Image("GitHubMark")
                         .resizable()
-                        .frame(width: 16, height: 16)
-                    Text("Quick Search")
-                        .scaledFont(13, weight: .semibold)
+                        .frame(width: 28, height: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Quick Search")
+                            .scaledFont(13, weight: .semibold)
+                        if let subtitle = releaseSubtitle {
+                            Text(subtitle)
+                                .scaledFont(11)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
-                Spacer()
-                Button {
-                    model.startNewIssue()
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                        .scaledFont(14)
-                        .foregroundStyle(model.isComposingIssue ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("New issue (⌘N)")
-                .keyboardShortcut("n", modifiers: .command)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 8)
-
-            if let release = model.latestRelease {
-                Button {
-                    model.showLatestRelease()
-                } label: {
-                    LatestReleaseCard(
-                        release: release,
-                        isSelected: model.isShowingRelease,
-                        update: model.apkUpdates[release.id]
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Show the release notes and files")
+            .buttonStyle(.plain)
+            .disabled(model.latestRelease == nil)
+            .help("Show the latest release")
+            Spacer()
+            Button {
+                model.startNewIssue()
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .scaledFont(14)
+                    .foregroundStyle(model.isComposingIssue ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("New issue (⌘N)")
+            .keyboardShortcut("n", modifiers: .command)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.top, 2)
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
+    }
+
+    /// "v5.2 · 2 days ago · 422 downloads", or the APK update's progress while it runs.
+    private var releaseSubtitle: String? {
+        guard let release = model.latestRelease else { return nil }
+        if let update = model.apkUpdates[release.id], update.isRunning { return update.status }
+        let downloads = release.assets.map(\.downloadCount).reduce(0, +)
+        var parts = [release.tagName, GitHubIssueHTML.relative(release.date)]
+        if downloads > 0 { parts.append(downloads == 1 ? "1 download" : "\(downloads.formatted()) downloads") }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -291,14 +304,14 @@ private struct GitHubIssuesView: View {
                 }
 
                 if !otherIssues.isEmpty {
-                    Section {
+                    Section(isExpanded: $showsOther) {
                         ForEach(otherIssues) { issue in
                             IssueRow(issue: issue, isUnread: model.unreadKeys.contains(issue.key))
                                 .tag(issue.id)
                                 .listRowBackground(rowBackground(for: issue))
                         }
                     } header: {
-                        Text("Other")
+                        Text("Other · \(otherIssues.count)")
                     }
                 }
 
@@ -364,10 +377,8 @@ private struct GitHubIssuesView: View {
         model.newKeys.contains(issue.key) || model.unreadKeys.contains(issue.key)
     }
 
-    private static let otherLabels: Set<String> = ["pending-release", "evidence required / invalid"]
-
     private func isOther(_ issue: GitHubIssue) -> Bool {
-        issue.labels.contains { Self.otherLabels.contains($0.name.lowercased()) }
+        GitHubIssuesModel.isOther(issue)
     }
 
     private var closedIssues: [GitHubIssue] { model.closedIssues }
@@ -441,68 +452,6 @@ private struct GitHubIssuesView: View {
 }
 
 /// The latest release, pinned above the issue list. Click it to see the notes and files.
-private struct LatestReleaseCard: View {
-    let release: GitHubRelease
-    let isSelected: Bool
-    let update: ReleaseAPKUpdater.Progress?
-
-    private var downloads: Int { release.assets.map(\.downloadCount).reduce(0, +) }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "tag")
-                .scaledFont(13, weight: .medium)
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(release.title)
-                        .scaledFont(13, weight: .semibold)
-                        .lineLimit(1)
-                    ReleaseBadge(text: "Latest", color: .green)
-                }
-                Group {
-                    if let update, update.isRunning {
-                        Text(update.status)
-                    } else {
-                        Text("Released \(GitHubIssueHTML.relative(release.date))\(downloads > 0 ? " · \(downloads.formatted()) downloads" : "")")
-                    }
-                }
-                .scaledFont(11)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.primary.opacity(isSelected ? 0.1 : 0.04))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.primary.opacity(isSelected ? 0 : 0.07))
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-    }
-}
-
-private struct ReleaseBadge: View {
-    let text: String
-    let color: Color
-
-    var body: some View {
-        Text(text)
-            .scaledFont(10, weight: .medium)
-            .foregroundStyle(color.opacity(0.85))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(color.opacity(0.06)))
-            .overlay(Capsule().strokeBorder(color.opacity(0.25)))
-    }
-}
-
 /// A release's notes and files, rendered like issue posts. The notes can be edited in place, and
 /// the latest release has "Update with latest code" (see `ReleaseAPKUpdater`).
 private struct ReleaseDetail: View {

@@ -376,15 +376,10 @@ final class GitHubIssuesAPI {
         body: Data? = nil,
         media: Media = .json
     ) async throws -> Data {
-        if GitHubIssuesMock.isEnabled, method == "GET" { // TEMPORARY mock data
-            return try GitHubIssuesMock.data(path: path, query: query)
-        }
         var components = URLComponents(url: Self.baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty {
             components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
         }
-        // TEMPORARY: mock mode has no token, but writes still go to GitHub.
-        let token = token.isEmpty ? try await GitHubCLI.token() : token
         var request = URLRequest(url: components.url!)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
