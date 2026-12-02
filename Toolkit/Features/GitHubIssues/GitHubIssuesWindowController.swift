@@ -359,10 +359,10 @@ private struct GitHubIssuesView: View {
             ? Color.primary.opacity(0.1)
             : (isNew ? Color.accentColor.opacity(0.1) : nil)
         if let fill {
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(fill)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 1)
+                .padding(.vertical, 2)
         }
     }
 
@@ -542,15 +542,18 @@ private struct IssueRow: View {
     let isUnread: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(issue.title)
                 .scaledFont(13, weight: isUnread ? .semibold : .medium)
                 .lineLimit(2)
+                .lineSpacing(1.5)
                 .foregroundStyle(.primary)
 
             HStack(spacing: 5) {
                 Text("#\(issue.number)")
+                    .monospacedDigit()
                 Text("·")
+                    .foregroundStyle(.tertiary)
                 Text(issue.user.login)
                 Spacer(minLength: 4)
                 if issue.comments > 0 {
@@ -578,9 +581,10 @@ private struct IssueRow: View {
                         LabelChip(label: label)
                     }
                 }
+                .padding(.top, 1)
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 7)
     }
 
     private func shortAge(_ date: Date) -> String {
@@ -605,12 +609,12 @@ private struct LabelChip: View {
             Circle().fill(color).frame(width: size * 0.6, height: size * 0.6)
             Text(label.name)
                 .scaledFont(size, weight: .medium)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary.opacity(0.75))
                 .lineLimit(1)
         }
         .padding(.horizontal, size * 0.7)
-        .padding(.vertical, size * 0.2)
-        .background(Capsule().fill(color.opacity(0.14)))
+        .padding(.vertical, size * 0.25)
+        .background(Capsule().fill(color.opacity(0.16)))
     }
 }
 
@@ -834,6 +838,7 @@ private struct IssueWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        configuration.setURLSchemeHandler(GitHubIssueImageCache.shared, forURLScheme: GitHubIssueImageCache.scheme)
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
@@ -1120,7 +1125,7 @@ private struct IssueHeader: View {
     private var issue: GitHubIssue { detail.issue }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             // The badge row lives in the toolbar (IssueFeed); this keeps its space.
             Color.clear.frame(height: 20)
 
@@ -1128,7 +1133,8 @@ private struct IssueHeader: View {
                 titleEditor
             } else {
                 Text(issue.title)
-                    .scaledFont(20, weight: .semibold)
+                    .scaledFont(22, weight: .semibold)
+                    .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .contentShape(Rectangle())
                     .onTapGesture { startEditingTitle() }
@@ -1149,7 +1155,7 @@ private struct IssueHeader: View {
             HStack(spacing: 8) {
                 TextField("Title", text: $titleDraft)
                     .textFieldStyle(.plain)
-                    .scaledFont(20, weight: .semibold)
+                    .scaledFont(22, weight: .semibold)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
@@ -1541,17 +1547,17 @@ private struct LabelToggleChip: View {
                     .scaledFont(8, weight: .heavy)
                     .foregroundStyle(color)
             } else {
-                Circle().fill(color.opacity(0.5)).frame(width: 7, height: 7)
+                Circle().fill(color.opacity(0.45)).frame(width: 6, height: 6)
             }
             Text(label.name)
-                .scaledFont(11, weight: isOn ? .semibold : .medium)
-                .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                .scaledFont(11, weight: isOn ? .semibold : .regular)
+                .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
                 .lineLimit(1)
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 3)
-        .background(Capsule().fill(isOn ? color.opacity(0.22) : Color.clear))
-        .overlay(Capsule().strokeBorder(isOn ? color.opacity(0.7) : Color.primary.opacity(0.14)))
+        .padding(.vertical, 3.5)
+        .background(Capsule().fill(isOn ? color.opacity(0.24) : Color.primary.opacity(0.045)))
+        .overlay(Capsule().strokeBorder(isOn ? color.opacity(0.6) : Color.clear))
         .contentShape(Capsule())
     }
 }

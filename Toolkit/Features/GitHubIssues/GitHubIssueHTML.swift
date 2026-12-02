@@ -109,7 +109,7 @@ enum GitHubIssueHTML {
         <style>\(css)</style>
         </head>
         <body>
-        <main class="feed">
+        <main class="feed thread">
         \(openImagesInApp(posts.joined(separator: "\n")))
         </main>
         </body>
@@ -286,7 +286,7 @@ enum GitHubIssueHTML {
     /// Points GitHub's image links at the in-app viewer instead of the browser.
     private static func openImagesInApp(_ html: String) -> String {
         var index = 0
-        return html.replacing(linkedImage) { match in
+        let linked = html.replacing(linkedImage) { match in
             let src = String(match.output.2).replacingOccurrences(of: "&amp;", with: "&")
             var components = URLComponents()
             components.scheme = "toolkit-image"
@@ -299,6 +299,8 @@ enum GitHubIssueHTML {
             let href = escape(components.url?.absoluteString ?? "")
             return "<a class=\"image-link\" href=\"\(href)\">\(match.output.1)</a>"
         }
+        // After the links are made, which need the original sources.
+        return GitHubIssueImageCache.rewriteImageSources(in: linked)
     }
 
     private static let pencilIcon = """
@@ -335,18 +337,18 @@ enum GitHubIssueHTML {
 
     private static let css = """
     :root {
-      --fg: #1d1d1f; --muted: #6e6e73; --card: rgba(0,0,0,0.035); --border: rgba(0,0,0,0.08);
-      --code: rgba(0,0,0,0.05); --accent: #0a84ff; --new: rgba(10,132,255,0.08);
+      --fg: #1d1d1f; --text: #2c2c2e; --muted: #6e6e73; --card: rgba(0,0,0,0.035); --border: rgba(0,0,0,0.08);
+      --rule: rgba(0,0,0,0.1); --code: rgba(0,0,0,0.05); --accent: #0a84ff; --new: rgba(10,132,255,0.08);
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --fg: #f2f2f7; --muted: #98989f; --card: rgba(255,255,255,0.045); --border: rgba(255,255,255,0.08);
-        --code: rgba(255,255,255,0.07); --new: rgba(10,132,255,0.14);
+        --fg: #f2f2f7; --text: #dcdce1; --muted: #98989f; --card: rgba(255,255,255,0.045); --border: rgba(255,255,255,0.08);
+        --rule: rgba(255,255,255,0.1); --code: rgba(255,255,255,0.07); --new: rgba(10,132,255,0.14);
       }
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; background: transparent; color: var(--fg); overscroll-behavior: none; }
-    body { font: 13px/1.55 -apple-system, BlinkMacSystemFont, sans-serif; padding: 4px 32px 20px; max-width: 924px; margin: 0 auto; }
+    body { font: 14px/1.6 -apple-system, BlinkMacSystemFont, sans-serif; padding: 4px 32px 20px; max-width: 924px; margin: 0 auto; }
     ::-webkit-scrollbar { width: 8px; height: 8px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: rgba(128,128,128,0.3); border-radius: 4px; }
@@ -362,7 +364,7 @@ enum GitHubIssueHTML {
     .who { display: flex; flex-direction: column; line-height: 1.3; min-width: 0; }
     .name { display: flex; align-items: center; gap: 6px; font-size: 13px; }
     .name strong { font-weight: 600; }
-    .time { font-size: 11.5px; }
+    .time { font-size: 12px; }
     .time:hover { text-decoration: none; color: var(--fg); }
     .spacer { flex: 1; }
     .badge { font-size: 10.5px; font-weight: 600; color: var(--muted); border: 1px solid var(--border); padding: 0 7px; border-radius: 999px; }
@@ -370,10 +372,22 @@ enum GitHubIssueHTML {
     .markdown { overflow-wrap: anywhere; }
     .markdown > :first-child { margin-top: 0; }
     .markdown > :last-child { margin-bottom: 0; }
-    .markdown p, .markdown ul, .markdown ol, .markdown pre, .markdown blockquote, .markdown table { margin: 0 0 10px; }
-    .markdown h1, .markdown h2, .markdown h3 { font-size: 14px; margin: 14px 0 8px; }
+    .markdown p, .markdown ul, .markdown ol, .markdown pre, .markdown blockquote, .markdown table { margin: 0 0 12px; }
+    .markdown ul, .markdown ol { padding-left: 22px; }
+    .markdown li + li, .markdown li > ul, .markdown li > ol { margin-top: 4px; }
+    .markdown li::marker { color: var(--muted); }
+    .markdown strong { font-weight: 600; color: var(--fg); }
+    .markdown h1, .markdown h2, .markdown h3 { color: var(--fg); font-weight: 600; line-height: 1.3; margin: 20px 0 8px; }
+    .markdown h1 { font-size: 18px; }
+    .markdown h2 { font-size: 16px; }
+    .markdown h3 { font-size: 14.5px; }
+    .markdown hr { border: none; height: 1px; background: var(--rule); margin: 16px 0; }
     /* Keep screenshots small; GitHub links each one to its full-size file, which opens in the browser. */
-    .markdown img, .markdown video { max-width: 100%; max-height: 320px; width: auto; height: auto; border-radius: 8px; vertical-align: top; }
+    /* !important: GitHub puts its own inline max-height (as large as 2000px) on each image. */
+    .markdown img, .markdown video {
+      max-width: min(100%, 420px) !important; max-height: 320px !important; width: auto !important; height: auto !important;
+      border-radius: 8px; vertical-align: top;
+    }
     .markdown a:has(> img) { display: inline-block; margin: 0 6px 6px 0; cursor: zoom-in; }
     .markdown a:has(> img):hover img { opacity: 0.85; }
     .actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
@@ -395,7 +409,7 @@ enum GitHubIssueHTML {
     .editor-button:hover { text-decoration: none; }
     .editor-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     .editor-button:disabled { opacity: 0.6; }
-    .markdown code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code); padding: 1px 5px; border-radius: 5px; }
+    .markdown code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code); padding: 1px 5px; border-radius: 5px; }
     .markdown pre { background: var(--code); padding: 12px; border-radius: 8px; overflow-x: auto; }
     .markdown pre code { background: none; padding: 0; }
     .markdown blockquote { border-left: 3px solid var(--border); margin-left: 0; padding-left: 12px; color: var(--muted); }
@@ -431,5 +445,19 @@ enum GitHubIssueHTML {
     .asset .muted { font-size: 12px; white-space: nowrap; }
     .asset-icon { color: var(--muted); display: inline-flex; }
     .asset-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* Issue page: a conversation thread rather than a stack of cards. Avatars sit in a gutter
+       joined by a line; each post's text lines up under its author's name. */
+    .thread { gap: 0; }
+    .thread .post { background: none; border: none; border-radius: 0; padding: 0 0 28px; position: relative; }
+    .thread .post:not(:last-child)::before {
+      content: ""; position: absolute; left: 17px; top: 46px; bottom: 8px; width: 2px; border-radius: 1px; background: var(--rule);
+    }
+    .thread .post-head { gap: 12px; margin-bottom: 4px; }
+    .thread .avatar { width: 36px; height: 36px; }
+    .thread .name { font-size: 13.5px; }
+    .thread .markdown { padding-left: 48px; color: var(--text); max-width: calc(72ch + 48px); }
+    .thread .post.is-new { background: none; border: none; }
+    .thread .post.is-new .avatar { box-shadow: 0 0 0 2px var(--accent); }
+    .thread .post.is-new .markdown { border-left: 2px solid var(--accent); margin-left: 17px; padding-left: 29px; }
     """
 }
