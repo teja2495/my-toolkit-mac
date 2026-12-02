@@ -30,7 +30,7 @@ private extension View {
     }
 }
 
-/// The GitHub Issues window. It loads data only when it opens or you refresh; nothing polls.
+/// The GitHub Issues window. It loads data only when it opens (at most once a minute) or you refresh; nothing polls.
 @MainActor
 final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
     /// Created on first use, so a disabled feature never builds the window.
@@ -128,6 +128,16 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         }
         openCurrent.isEnabled = current != nil
         menu.addItem(openCurrent)
+        let copyLink = ClosureMenuItem(
+            model.isShowingRelease ? "Copy Release Link" : "Copy Issue Link",
+            symbol: "link"
+        ) {
+            guard let url = current?.url else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        }
+        copyLink.isEnabled = current != nil
+        menu.addItem(copyLink)
         menu.addItem(ClosureMenuItem("Open GitHub", symbol: "safari") {
             NSWorkspace.shared.open(GitHubIssuesAPI.issuesPageURL)
         })
@@ -144,11 +154,13 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
-        // Fresh data each time it opens; skip only if the same filter is already loading.
-        if filterChanged || !model.isLoading {
+        // Fresh data when it opens, unless it loaded within the last minute (⌘R always reloads).
+        if filterChanged {
             model.refresh()
+        } else {
+            model.refreshIfStale()
         }
-        model.refreshReleases()
+        model.refreshReleases(force: false)
         GitHubIssuesDockIcon.windowDidOpen { [weak self] in self?.window?.close() }
     }
 
@@ -185,6 +197,7 @@ private struct GitHubIssuesView: View {
                 )
             }
         }
+        .animation(.easeOut(duration: 0.18), value: model.viewedImage)
         // An invisible item keeps the toolbar (and so the title bar's height) the same in every
         // view; without it the layout jumps when the release or new-issue view has no toolbar items.
         .toolbar {
@@ -348,6 +361,8 @@ private struct GitHubIssuesView: View {
             }
             .listStyle(.sidebar)
             .scrollIndicators(.never)
+            // Rows glide between sections when a refresh changes what's unread or new.
+            .animation(.smooth(duration: 0.28), value: listSignature)
         }
     }
 
@@ -364,6 +379,16 @@ private struct GitHubIssuesView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 2)
         }
+    }
+
+    /// Changes only when rows move, appear or change, not on selection.
+    private var listSignature: Int {
+        var hasher = Hasher()
+        hasher.combine(model.issues)
+        hasher.combine(model.closedIssues)
+        hasher.combine(model.newKeys)
+        hasher.combine(model.unreadKeys)
+        return hasher.finalize()
     }
 
     /// Open issues never opened in Toolkit, or with comments from others since you last read them.
@@ -414,6 +439,8 @@ private struct GitHubIssuesView: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        .animation(.easeInOut(duration: 0.2), value: model.isLoading)
+        .animation(.easeInOut(duration: 0.2), value: model.unreadKeys.count)
         .background(.bar)
     }
 
@@ -434,8 +461,33 @@ private struct GitHubIssuesView: View {
         return days == 1 ? "1 day ago" : "\(days) days ago"
     }
 
-    @ViewBuilder
+    private enum DetailPhase: Hashable {
+        case release, compose, none, loading, loaded, failed
+    }
+
+    private var detailPhase: DetailPhase {
+        if model.isShowingRelease, model.latestRelease != nil { return .release }
+        if model.isComposingIssue { return .compose }
+        switch model.detail {
+        case .none: return .none
+        case .loading: return .loading
+        case .loaded: return .loaded
+        case .failed: return .failed
+        }
+    }
+
     private var detail: some View {
+        ZStack {
+            detailContent
+                .id(detailPhase)
+                .transition(.opacity)
+        }
+        // Only switching between kinds of content fades; moving between issues swaps in place.
+        .animation(.easeInOut(duration: 0.18), value: detailPhase)
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
         if model.isShowingRelease, let release = model.latestRelease {
             ReleaseDetail(model: model, release: release)
         } else if model.isComposingIssue {
@@ -639,10 +691,48 @@ private struct IssueFeed: View {
     @State private var editor: GitHubIssueHTML.PostEditor?
     @State private var commentToDelete: GitHubComment?
     @State private var actionError: String?
+    /// The page is rebuilt only when what it shows changes, not on every layout pass
+    /// (resizing the window re-renders this view each frame).
+    @State private var pageMemo = PageMemo()
+
+    final class PageMemo {
+        struct Key: Equatable {
+            let issueID: Int
+            let body: String?
+            let commentIDs: [Int]
+            let commentBodies: [String?]
+            let previouslySeen: Date
+            let viewer: String?
+            let editor: GitHubIssueHTML.PostEditor?
+            /// Keeps "5 minutes ago" current.
+            let minute: Int
+        }
+
+        private var key: Key?
+        private var html = ""
+
+        func page(for detail: GitHubIssuesModel.Detail, editor: GitHubIssueHTML.PostEditor?) -> String {
+            let key = Key(
+                issueID: detail.issue.id,
+                body: detail.body.bodyHTML,
+                commentIDs: detail.comments.map(\.id),
+                commentBodies: detail.comments.map(\.bodyHTML),
+                previouslySeen: detail.previouslySeen,
+                viewer: detail.viewerLogin,
+                editor: editor,
+                minute: Int(Date().timeIntervalSince1970 / 60)
+            )
+            if key != self.key {
+                self.key = key
+                html = GitHubIssueHTML.page(for: detail, editor: editor)
+            }
+            return html
+        }
+    }
 
     var body: some View {
         IssueWebView(
-            html: GitHubIssueHTML.page(for: detail, editor: editor),
+            html: pageMemo.page(for: detail, editor: editor),
             issueID: detail.issue.id,
             postCount: detail.comments.count,
             insets: NSEdgeInsets(
@@ -790,6 +880,7 @@ private struct ImageViewer: View {
                         .aspectRatio(contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                         .shadow(radius: 24)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
                 case .failure where !image.isFresh:
                     ProgressView().controlSize(.large).tint(.white)
                         .onAppear(perform: refresh)
@@ -800,6 +891,7 @@ private struct ImageViewer: View {
                     ProgressView().controlSize(.large).tint(.white)
                 }
             }
+            .transaction { $0.animation = .easeOut(duration: 0.2) }
             .id(image.url)
             .padding(.horizontal, 60)
             .padding(.vertical, 56)
@@ -867,10 +959,12 @@ private struct IssueWebView: NSViewRepresentable {
         coordinator.issueID = issueID
         coordinator.postCount = postCount
         // The page starts with the header's room already in it, so the posts don't jump after loading.
-        let padded = html.replacingOccurrences(
+        var padded = html.replacingOccurrences(
             of: "</head>",
             with: "<style>body { \(coordinator.layoutCSS) }</style></head>"
         )
+        // Only a newly opened issue eases its posts in.
+        if isSameIssue { padded = padded.replacingOccurrences(of: "<body>", with: "<body class=\"settled\">") }
         let load = { webView.loadHTMLString(padded, baseURL: URL(string: "https://github.com/")) }
         guard isSameIssue, !coordinator.scrollsToEndOnLoad else {
             load()
@@ -886,7 +980,7 @@ private struct IssueWebView: NSViewRepresentable {
             return
         }
         let script = """
-        { const y = window.scrollY; document.body.innerHTML = \(literal); window.scrollTo(0, y); }
+        { const y = window.scrollY; document.body.classList.add('settled'); document.body.innerHTML = \(literal); window.scrollTo(0, y); }
         \(Coordinator.fitEditorScript)
         """
         webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
@@ -1367,24 +1461,10 @@ private struct NewIssueForm: View {
     @State private var error: String?
     @FocusState private var titleFocused: Bool
 
-    /// Kind labels and the title prefix each one adds.
-    private static let prefixes: [(label: String, prefix: String)] = [
-        ("feature", "[Feature]"),
-        ("enhancement", "[Enhancement]"),
-        ("bug", "[Bug]"),
-        ("question", "[Question]"),
-        ("other", "[Other]"),
-    ]
-
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// The title without a kind prefix, if it has one.
-    private var titleWithoutPrefix: String {
-        for (_, prefix) in Self.prefixes where trimmedTitle.lowercased().hasPrefix(prefix.lowercased()) {
-            return String(trimmedTitle.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-        }
-        return trimmedTitle
-    }
+    private var titleWithoutPrefix: String { GitHubIssueKind.strippingPrefix(title) }
 
     var body: some View {
         ScrollView {
@@ -1458,12 +1538,8 @@ private struct NewIssueForm: View {
     /// Picking a kind label puts its prefix on the title, e.g. "[Feature] ...".
     private func toggle(_ label: GitHubLabel, isOn: Bool) {
         if isOn { labels.remove(label.name) } else { labels.insert(label.name) }
-        let rest = titleWithoutPrefix
-        if let kind = Self.prefixes.first(where: { kind in labels.contains { $0.lowercased() == kind.label } }) {
-            title = rest.isEmpty ? "\(kind.prefix) " : "\(kind.prefix) \(rest)"
-        } else {
-            title = rest
-        }
+        let added: Set<String> = isOn ? [] : [label.name.lowercased()]
+        title = GitHubIssueKind.title(title, kind: GitHubIssueKind.kind(of: Array(labels), added: added))
     }
 
     private func create() {

@@ -1,6 +1,44 @@
 import Combine
 import Foundation
 
+/// The kind labels and the title prefix each one puts on an issue, e.g. "[Bug] Crash on launch".
+enum GitHubIssueKind {
+    static let prefixes: [(label: String, prefix: String)] = [
+        ("feature", "[Feature]"),
+        ("enhancement", "[Enhancement]"),
+        ("bug", "[Bug]"),
+        ("question", "[Question]"),
+        ("other", "[Other]"),
+    ]
+
+    static func isKind(_ label: String) -> Bool {
+        prefixes.contains { $0.label == label.lowercased() }
+    }
+
+    /// The title without a kind prefix, if it has one.
+    static func strippingPrefix(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (_, prefix) in prefixes where trimmed.lowercased().hasPrefix(prefix.lowercased()) {
+            return String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return trimmed
+    }
+
+    /// The title with the prefix for `label`, or with no prefix when `label` is nil.
+    static func title(_ title: String, kind label: String?) -> String {
+        let rest = strippingPrefix(title)
+        guard let label, let kind = prefixes.first(where: { $0.label == label.lowercased() }) else { return rest }
+        return rest.isEmpty ? "\(kind.prefix) " : "\(kind.prefix) \(rest)"
+    }
+
+    /// The kind the labels give: one just added wins, otherwise the first in `prefixes` order.
+    static func kind(of labels: [String], added: Set<String> = []) -> String? {
+        let lowered = labels.map { $0.lowercased() }
+        if let new = lowered.first(where: { added.contains($0) && isKind($0) }) { return new }
+        return prefixes.first { lowered.contains($0.label) }?.label
+    }
+}
+
 @MainActor
 final class GitHubIssuesModel: ObservableObject {
     struct Detail {
@@ -79,7 +117,11 @@ final class GitHubIssuesModel: ObservableObject {
         isShowingRelease = true
     }
 
-    func refreshReleases() {
+    private var releasesFetchedAt: Date?
+
+    /// `force` is for ⌘R; otherwise a copy younger than `freshness` is kept.
+    func refreshReleases(force: Bool = true) {
+        if !force, let fetched = releasesFetchedAt, Date().timeIntervalSince(fetched) < Self.freshness { return }
         releasesTask?.cancel()
         releasesError = nil
         releasesTask = Task { [weak self] in
@@ -87,7 +129,9 @@ final class GitHubIssuesModel: ObservableObject {
             do {
                 let found = try await self.client().releases()
                 guard !Task.isCancelled else { return }
-                self.releases = Array(found.prefix(5))
+                self.releasesFetchedAt = Date()
+                let latest = Array(found.prefix(5))
+                if latest != self.releases { self.releases = latest }
                 self.saveCache()
             } catch {
                 guard !Task.isCancelled else { return }
@@ -245,6 +289,18 @@ final class GitHubIssuesModel: ObservableObject {
         try? data.write(to: url, options: .atomic)
     }
 
+    /// Opening the window within this long of the last load reuses it; ⌘R always reloads.
+    static let freshness: TimeInterval = 60
+    /// When the list last came from GitHub in this run (not from the saved cache).
+    private var fetchedAt: Date?
+
+    /// Reloads unless the list loaded moments ago, so reopening the window doesn't hit GitHub again.
+    func refreshIfStale() {
+        if isLoading { return }
+        if errorMessage == nil, let fetchedAt, Date().timeIntervalSince(fetchedAt) < Self.freshness { return }
+        refresh()
+    }
+
     func refresh() {
         refreshTask?.cancel()
         isLoading = true
@@ -260,38 +316,42 @@ final class GitHubIssuesModel: ObservableObject {
                     .filter { filter.matches($0) || Self.isOther($0) }
                     .sorted { $0.createdAt > $1.createdAt }
                 guard !Task.isCancelled else { return }
-                self.issues = found
+                if found != self.issues { self.issues = found }
+                self.fetchedAt = Date()
                 self.lastRefreshed = Date()
                 self.isLoading = false
                 self.seenStore.prune(keeping: Set(found.map(\.key)))
                 let baseline = self.seenStore.baseline
-                self.newKeys = Set(found.filter {
+                let newKeys = Set(found.filter {
                     !self.seenStore.hasOpened($0.key) && $0.createdAt > baseline
                 }.map(\.key))
-                self.unreadKeys = await self.findUnread(in: found, api: api)
+                if newKeys != self.newKeys { self.newKeys = newKeys }
+                let unread = await self.findUnread(in: found, api: api)
+                guard !Task.isCancelled else { return }
+                if unread != self.unreadKeys { self.unreadKeys = unread }
                 self.saveCache()
                 if self.selection == nil {
                     // Leave new issues unopened so they stay in the New section.
                     self.selection = found.first(where: { !self.newKeys.contains($0.key) })?.id
                 } else if let selected = self.selectedIssue, self.unreadKeys.contains(selected.key) {
                     // New comments on the open issue: show them.
-                    self.loadDetail()
+                    self.loadDetail(force: true)
                 } else if case .failed = self.detail {
-                    self.loadDetail()
+                    self.loadDetail(force: true)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
                 self.errorMessage = error.localizedDescription
-                // A failed token may have expired; ask the CLI again next time.
-                self.api = nil
+                // A rejected token may have expired; ask the CLI again next time.
+                if (error as? GitHubIssuesAPI.Failure)?.isUnauthorized == true { self.api = nil }
             }
         }
         if showsClosed { loadClosed() }
     }
 
     func reloadDetail() {
-        loadDetail()
+        loadDetail(force: true)
     }
 
     /// GitHub's signed image links expire after a few minutes. Reload the issue for fresh ones,
@@ -299,7 +359,7 @@ final class GitHubIssuesModel: ObservableObject {
     func refreshViewedImage() {
         guard let viewedImage, !viewedImage.isFresh else { return }
         reopenImageIndex = viewedImage.index
-        loadDetail()
+        loadDetail(force: true)
     }
 
     // MARK: - Closed
@@ -322,7 +382,13 @@ final class GitHubIssuesModel: ObservableObject {
 
     // MARK: - Detail
 
-    private func loadDetail() {
+    /// When each issue's detail last came from GitHub, and the issue's `updatedAt` then.
+    private var detailFetched: [Int: (at: Date, updatedAt: Date)] = [:]
+
+    /// Shows the cached copy at once. GitHub is asked again only if the issue changed or the copy
+    /// is older than `freshness` (or `force`), and only once the selection settles, so arrowing
+    /// through the list doesn't send two requests per row.
+    private func loadDetail(force: Bool = false) {
         detailTask?.cancel()
         guard let issue = selectedIssue else {
             detail = .none
@@ -332,6 +398,12 @@ final class GitHubIssuesModel: ObservableObject {
         if var cached {
             cached.issue = issue
             detail = .loaded(cached)
+            if !force, let fetched = detailFetched[issue.id],
+               issue.updatedAt <= fetched.updatedAt,
+               Date().timeIntervalSince(fetched.at) < Self.freshness {
+                markRead(issue)
+                return
+            }
         } else {
             detail = .loading
         }
@@ -339,6 +411,7 @@ final class GitHubIssuesModel: ObservableObject {
         detailTask = Task { [weak self] in
             guard let self else { return }
             do {
+                if !force { try await Task.sleep(for: .milliseconds(cached == nil ? 80 : 200)) }
                 let api = try await self.client()
                 async let body = api.issueBody(for: issue)
                 async let comments = api.comments(for: issue)
@@ -350,6 +423,7 @@ final class GitHubIssuesModel: ObservableObject {
                     viewerLogin: self.viewerLogin
                 )
                 guard !Task.isCancelled, self.selectedIssue?.id == issue.id else { return }
+                self.detailFetched[issue.id] = (Date(), issue.updatedAt)
                 self.detail = .loaded(loaded)
                 if let index = self.reopenImageIndex {
                     self.reopenImageIndex = nil
@@ -358,9 +432,7 @@ final class GitHubIssuesModel: ObservableObject {
                         ? ViewedImage(url: urls[index], index: index, isFresh: true)
                         : nil
                 }
-                self.seenStore.markSeen(issue.key)
-                self.unreadKeys.remove(issue.key)
-                self.newKeys.remove(issue.key)
+                self.markRead(issue)
             } catch {
                 guard !Task.isCancelled, self.selectedIssue?.id == issue.id else { return }
                 // Keep showing the earlier copy if there is one.
@@ -372,6 +444,12 @@ final class GitHubIssuesModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func markRead(_ issue: GitHubIssue) {
+        seenStore.markSeen(issue.key)
+        if unreadKeys.contains(issue.key) { unreadKeys.remove(issue.key) }
+        if newKeys.contains(issue.key) { newKeys.remove(issue.key) }
     }
 
     // MARK: - Labels and comments
@@ -388,11 +466,24 @@ final class GitHubIssuesModel: ObservableObject {
         }
     }
 
+    /// Saves the labels; a change of kind label (feature, bug, …) also changes the title's prefix.
     func setLabels(_ names: [String], on issue: GitHubIssue) async throws {
+        let before = currentCopy(of: issue)
+        let oldNames = Set(before.labels.map { $0.name.lowercased() })
         let labels = try await client().setLabels(names, on: issue)
         var updated = currentCopy(of: issue)
         updated.labels = labels
         replace(updated)
+
+        let newNames = labels.map(\.name)
+        let oldKind = GitHubIssueKind.kind(of: before.labels.map(\.name))
+        let added = Set(newNames.map { $0.lowercased() }).subtracting(oldNames)
+        let newKind = GitHubIssueKind.kind(of: newNames, added: added)
+        guard newKind != oldKind else { return }
+        let title = GitHubIssueKind.title(updated.title, kind: newKind)
+            .trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty, title != updated.title else { return }
+        try await updateTitle(title, on: updated)
     }
 
     /// Creates an issue, adds it to the top of the list and selects it.
@@ -503,28 +594,34 @@ final class GitHubIssuesModel: ObservableObject {
         max(seenStore.lastSeen(key), gitHubLastRead ?? .distantPast)
     }
 
+    /// Past answers, so an issue that hasn't changed isn't asked about again.
+    private var unreadChecks: [String: (updatedAt: Date, seen: Date, isUnread: Bool)] = [:]
+
     /// An issue is unread when someone else commented after it was last opened here or read on GitHub.
+    /// Asks one issue at a time: GitHub's guidance is serial requests, since bursts of parallel
+    /// ones trip its secondary rate limit.
     private func findUnread(in issues: [GitHubIssue], api: GitHubIssuesAPI) async -> Set<String> {
         let lastRead = await api.lastReadDates(since: seenStore.baseline)
         let viewer = viewerLogin
-        let candidates = issues.compactMap { issue -> (GitHubIssue, String, Date)? in
+        var keys: Set<String> = []
+        for issue in issues {
             let seen = effectiveLastSeen(issue.key, gitHubLastRead: lastRead[issue.key])
-            guard issue.comments > 0, issue.updatedAt > seen else { return nil }
-            return (issue, issue.key, seen)
-        }
-        return await withTaskGroup(of: String?.self) { group in
-            for (issue, key, seen) in candidates {
-                group.addTask { @MainActor in
-                    guard let comments = try? await api.comments(for: issue, since: seen) else { return nil }
-                    let hasNew = comments.contains { $0.createdAt > seen && $0.user.login != viewer }
-                    return hasNew ? key : nil
-                }
+            guard issue.comments > 0, issue.updatedAt > seen else { continue }
+            if let check = unreadChecks[issue.key], check.updatedAt == issue.updatedAt, check.seen == seen {
+                if check.isUnread { keys.insert(issue.key) }
+                continue
             }
-            var keys: Set<String> = []
-            for await key in group {
-                if let key { keys.insert(key) }
+            // Low on requests or cancelled: keep what the list showed before.
+            guard !Task.isCancelled, !GitHubRequestGate.isRunningLow,
+                  let comments = try? await api.comments(for: issue, since: seen)
+            else {
+                if unreadKeys.contains(issue.key) { keys.insert(issue.key) }
+                continue
             }
-            return keys
+            let hasNew = comments.contains { $0.createdAt > seen && $0.user.login != viewer }
+            unreadChecks[issue.key] = (issue.updatedAt, seen, hasNew)
+            if hasNew { keys.insert(issue.key) }
         }
+        return keys
     }
 }

@@ -21,7 +21,24 @@ final class GitHubIssueImageCache: NSObject, WKURLSchemeHandler {
     private override init() {
         memory.totalCostLimit = 64 * 1024 * 1024
         super.init()
-        if let directory { try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        if let directory {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            Task.detached(priority: .background) { Self.pruneFiles(in: directory) }
+        }
+    }
+
+    /// Images not viewed for a month are dropped, so the folder doesn't grow forever.
+    nonisolated private static func pruneFiles(in directory: URL) {
+        let fileManager = FileManager.default
+        let cutoff = Date().addingTimeInterval(-30 * 86_400)
+        let files = (try? fileManager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentAccessDateKey, .contentModificationDateKey]
+        )) ?? []
+        for file in files {
+            let values = try? file.resourceValues(forKeys: [.contentAccessDateKey, .contentModificationDateKey])
+            let used = values?.contentAccessDate ?? values?.contentModificationDate ?? .distantPast
+            if used < cutoff { try? fileManager.removeItem(at: file) }
+        }
     }
 
     /// Hosts whose image links carry a changing token.

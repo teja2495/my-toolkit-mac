@@ -177,9 +177,19 @@ final class GitHubIssuesAPI {
 
     enum Failure: LocalizedError {
         case http(Int, String)
+        /// GitHub asked us to slow down; nothing is sent until this time.
+        case rateLimited(until: Date)
+
+        var isUnauthorized: Bool {
+            if case .http(401, _) = self { return true }
+            return false
+        }
 
         var errorDescription: String? {
             switch self {
+            case .rateLimited(let until):
+                let minutes = max(1, Int((until.timeIntervalSinceNow / 60).rounded(.up)))
+                return "GitHub's rate limit was reached. Try again in \(minutes == 1 ? "a minute" : "\(minutes) minutes")."
             case .http(401, _):
                 return "GitHub rejected the CLI token. Run `gh auth login` in Terminal, then refresh."
             case .http(let status, let message):
@@ -307,7 +317,7 @@ final class GitHubIssuesAPI {
         var all: [GitHubComment] = []
         var parameters = ["per_page": "100"]
         if let since {
-            parameters["since"] = ISO8601DateFormatter().string(from: since)
+            parameters["since"] = since.formatted(.iso8601)
         }
         for page in 1...5 {
             parameters["page"] = String(page)
@@ -330,7 +340,7 @@ final class GitHubIssuesAPI {
         do {
             threads = try await send("GET", "notifications", query: [
                 "all": "true",
-                "since": ISO8601DateFormatter().string(from: since),
+                "since": since.formatted(.iso8601),
                 "per_page": "50",
             ])
         } catch {
@@ -392,12 +402,122 @@ final class GitHubIssuesAPI {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
+        let isRead = method == "GET"
+        let cacheKey = "\(media.accept) \(request.url!.absoluteString)"
+        try GitHubRequestGate.checkNotPaused()
+        if isRead {
+            // Conditional request: a 304 reply costs nothing against the rate limit.
+            if let cached = GitHubRequestGate.cached(cacheKey) {
+                request.setValue(cached.etag, forHTTPHeaderField: "If-None-Match")
+            }
+        } else {
+            // GitHub asks for at least a second between requests that change things.
+            let wait = GitHubRequestGate.reserveWriteSlot()
+            if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
+        }
+
         let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        if let http { GitHubRequestGate.note(http) }
+        if status == 304, let cached = GitHubRequestGate.cached(cacheKey) {
+            return cached.data
+        }
         guard (200..<300).contains(status) else {
             let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String
+            if let http, let until = GitHubRequestGate.pauseIfLimited(http, status: status, message: message ?? "") {
+                throw Failure.rateLimited(until: until)
+            }
             throw Failure.http(status, message ?? "")
         }
+        if isRead, let etag = http?.value(forHTTPHeaderField: "ETag") {
+            GitHubRequestGate.store(cacheKey, etag: etag, data: data)
+        }
         return data
+    }
+}
+
+/// Keeps Toolkit within GitHub's REST API rules (docs: "Best practices for using the REST API"):
+/// conditional requests with ETags, a pause when GitHub reports a primary or secondary rate limit,
+/// and writes spaced a second apart. Shared by every client, so a refreshed token keeps it.
+enum GitHubRequestGate {
+    private struct Cached {
+        let etag: String
+        let data: Data
+        var lastUsed: Date
+    }
+
+    private static var responses: [String: Cached] = [:]
+    private static let maxCachedResponses = 300
+    private static var pausedUntil: Date?
+    private static var nextWrite: Date = .distantPast
+
+    /// Below this many requests left, optional background checks are skipped.
+    private static let lowRemaining = 100
+    private(set) static var remaining: Int?
+
+    static var isRunningLow: Bool {
+        if let pausedUntil, pausedUntil > Date() { return true }
+        return (remaining ?? .max) < lowRemaining
+    }
+
+    static func checkNotPaused() throws {
+        guard let until = pausedUntil else { return }
+        if until > Date() { throw GitHubIssuesAPI.Failure.rateLimited(until: until) }
+        pausedUntil = nil
+    }
+
+    static func cached(_ key: String) -> (etag: String, data: Data)? {
+        guard var entry = responses[key] else { return nil }
+        entry.lastUsed = Date()
+        responses[key] = entry
+        return (entry.etag, entry.data)
+    }
+
+    static func store(_ key: String, etag: String, data: Data) {
+        responses[key] = Cached(etag: etag, data: data, lastUsed: Date())
+        guard responses.count > maxCachedResponses else { return }
+        // Drop the least recently used quarter.
+        let stale = responses.sorted { $0.value.lastUsed < $1.value.lastUsed }.prefix(maxCachedResponses / 4)
+        for (key, _) in stale { responses.removeValue(forKey: key) }
+    }
+
+    /// Seconds to wait before the next write may be sent.
+    static func reserveWriteSlot() -> TimeInterval {
+        let now = Date()
+        let slot = max(now, nextWrite)
+        nextWrite = slot.addingTimeInterval(1)
+        return slot.timeIntervalSince(now)
+    }
+
+    static func note(_ response: HTTPURLResponse) {
+        if let value = response.value(forHTTPHeaderField: "x-ratelimit-remaining"), let count = Int(value) {
+            remaining = count
+            if count == 0, let reset = resetDate(response) { pausedUntil = reset }
+        }
+    }
+
+    /// For a rate-limit reply, pauses requests and returns until when. Other errors return nil.
+    static func pauseIfLimited(_ response: HTTPURLResponse, status: Int, message: String) -> Date? {
+        guard status == 403 || status == 429 else { return nil }
+        let until: Date
+        if let value = response.value(forHTTPHeaderField: "retry-after"), let seconds = Double(value) {
+            until = Date().addingTimeInterval(seconds)
+        } else if response.value(forHTTPHeaderField: "x-ratelimit-remaining") == "0", let reset = resetDate(response) {
+            until = reset
+        } else if status == 429 || message.localizedCaseInsensitiveContains("rate limit") {
+            // A secondary limit without a time: GitHub says wait at least a minute.
+            until = Date().addingTimeInterval(60)
+        } else {
+            return nil
+        }
+        pausedUntil = max(pausedUntil ?? .distantPast, until)
+        return pausedUntil
+    }
+
+    private static func resetDate(_ response: HTTPURLResponse) -> Date? {
+        response.value(forHTTPHeaderField: "x-ratelimit-reset")
+            .flatMap(TimeInterval.init)
+            .map { Date(timeIntervalSince1970: $0) }
     }
 }

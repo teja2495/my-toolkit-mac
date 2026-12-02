@@ -57,7 +57,7 @@ enum GitHubIssueHTML {
 
     /// A post being edited in place: its body becomes a form whose Save the app intercepts
     /// (page JavaScript is off, so this is a plain form submission).
-    struct PostEditor {
+    struct PostEditor: Equatable {
         enum Target: Equatable {
             case description
             case comment(id: Int)
@@ -321,10 +321,14 @@ enum GitHubIssueHTML {
         }
     }
 
-    static func relative(_ date: Date) -> String {
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .full
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return formatter
+    }()
+
+    static func relative(_ date: Date) -> String {
+        relativeFormatter.localizedString(for: date, relativeTo: Date())
     }
 
     static func escape(_ text: String) -> String {
@@ -392,6 +396,13 @@ enum GitHubIssueHTML {
     .markdown a:has(> img):hover img { opacity: 0.85; }
     .actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
     .post:hover .actions { opacity: 1; }
+    /* Posts ease in when an issue opens; edits on the same page (body.settled) don't replay it. */
+    @keyframes post-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    body:not(.settled) .post { animation: post-in 0.22s ease-out both; }
+    body:not(.settled) .post:nth-child(2) { animation-delay: 0.03s; }
+    body:not(.settled) .post:nth-child(3) { animation-delay: 0.06s; }
+    body:not(.settled) .post:nth-child(n+4) { animation-delay: 0.09s; }
+    @media (prefers-reduced-motion: reduce) { body:not(.settled) .post { animation: none; } }
     .action { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 7px; color: var(--muted); }
     .action:hover { background: var(--code); color: var(--fg); text-decoration: none; }
     .action.destructive:hover { color: #ff453a; }
