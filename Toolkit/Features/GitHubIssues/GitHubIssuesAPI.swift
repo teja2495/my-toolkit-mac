@@ -1,6 +1,6 @@
 import Foundation
 
-struct GitHubUser: Decodable, Hashable {
+struct GitHubUser: Codable, Hashable {
     let login: String
     let avatarURL: URL?
 
@@ -10,14 +10,14 @@ struct GitHubUser: Decodable, Hashable {
     }
 }
 
-struct GitHubLabel: Decodable, Hashable, Identifiable {
+struct GitHubLabel: Codable, Hashable, Identifiable {
     let name: String
     let color: String
 
     var id: String { name }
 }
 
-struct GitHubIssue: Decodable, Identifiable, Hashable {
+struct GitHubIssue: Codable, Identifiable, Hashable {
     let id: Int
     let number: Int
     var title: String
@@ -33,7 +33,7 @@ struct GitHubIssue: Decodable, Identifiable, Hashable {
     let pullRequest: PullRequestMarker?
 
     /// Present only on pull requests, which the issues API also returns.
-    struct PullRequestMarker: Decodable, Hashable {}
+    struct PullRequestMarker: Codable, Hashable {}
 
     enum CodingKeys: String, CodingKey {
         case id, number, title, user, labels, comments, state
@@ -103,8 +103,8 @@ struct GitHubComment: Decodable, Identifiable {
     }
 }
 
-struct GitHubRelease: Decodable, Identifiable, Hashable {
-    struct Asset: Decodable, Identifiable, Hashable {
+struct GitHubRelease: Codable, Identifiable, Hashable {
+    struct Asset: Codable, Identifiable, Hashable {
         let id: Int
         let name: String
         let size: Int

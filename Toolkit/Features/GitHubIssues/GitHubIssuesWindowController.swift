@@ -149,10 +149,17 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
             model.refresh()
         }
         model.refreshReleases()
+        GitHubIssuesDockIcon.windowDidOpen { [weak self] in self?.window?.close() }
     }
 
     func hide() {
+        let wasVisible = window?.isVisible == true
         window?.orderOut(nil)
+        if wasVisible { GitHubIssuesDockIcon.windowDidClose() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        GitHubIssuesDockIcon.windowDidClose()
     }
 }
 
@@ -266,7 +273,8 @@ private struct GitHubIssuesView: View {
             MessageView(systemImage: "exclamationmark.triangle", title: "Couldn't load issues", message: error) {
                 Button("Try Again") { model.refresh() }
             }
-        } else if model.isLoading && model.issues.isEmpty && model.closedIssues.isEmpty {
+        } else if model.lastRefreshed == nil && model.issues.isEmpty && model.closedIssues.isEmpty {
+            // Nothing loaded yet (no cache either): wait rather than say there are no issues.
             ProgressView()
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -299,7 +307,7 @@ private struct GitHubIssuesView: View {
                             .listRowBackground(rowBackground(for: issue))
                     }
                 } header: {
-                    Text("Open")
+                    Text("Issues")
                         .background(SubtleScrollers())
                 }
 
@@ -315,32 +323,31 @@ private struct GitHubIssuesView: View {
                     }
                 }
 
-                if model.showsClosed {
-                    Section {
-                        if closedIssues.isEmpty {
-                            HStack {
-                                if model.isLoadingClosed {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Text("No closed issues.")
-                                        .scaledFont(12)
-                                        .foregroundStyle(.secondary)
-                                }
+                Section(isExpanded: $model.showsClosed) {
+                    if closedIssues.isEmpty {
+                        HStack {
+                            if model.isLoadingClosed {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("No closed issues.")
+                                    .scaledFont(12)
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(.vertical, 6)
-                            .selectionDisabled()
                         }
-                        ForEach(closedIssues) { issue in
-                            IssueRow(issue: issue, isUnread: false)
-                                .tag(issue.id)
-                                .listRowBackground(rowBackground(for: issue))
-                        }
-                    } header: {
-                        Text("Closed · Recent Activity")
+                        .padding(.vertical, 6)
+                        .selectionDisabled()
                     }
+                    ForEach(closedIssues) { issue in
+                        IssueRow(issue: issue, isUnread: false)
+                            .tag(issue.id)
+                            .listRowBackground(rowBackground(for: issue))
+                    }
+                } header: {
+                    Text("Closed · Recent Activity")
                 }
             }
             .listStyle(.sidebar)
+            .scrollIndicators(.never)
         }
     }
 
@@ -392,18 +399,16 @@ private struct GitHubIssuesView: View {
                     .foregroundStyle(.orange)
                     .help(model.errorMessage ?? "")
             }
-            Text(footerText)
+            // Re-rendered every 30 s so "x min ago" stays current.
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                Text(footerText(now: context.date))
+            }
             if !model.unreadKeys.isEmpty {
                 Text("·")
                 Circle().fill(Color.accentColor).frame(width: 6, height: 6)
                 Text("\(model.unreadKeys.count) unread")
             }
             Spacer()
-            Button(model.showsClosed ? "Hide Closed" : "Show Last \(GitHubIssuesModel.closedLimit) Closed") {
-                model.showsClosed.toggle()
-            }
-            .buttonStyle(.borderless)
-            .scaledFont(11, weight: .medium)
         }
         .scaledFont(11)
         .foregroundStyle(.secondary)
@@ -412,10 +417,21 @@ private struct GitHubIssuesView: View {
         .background(.bar)
     }
 
-    private var footerText: String {
+    private func footerText(now: Date) -> String {
         let count = model.issues.count == 1 ? "1 open" : "\(model.issues.count) open"
         guard let date = model.lastRefreshed else { return count }
-        return "\(count) · \(date.formatted(date: .omitted, time: .shortened))"
+        return "\(count) · Last refreshed \(Self.ago(date, now: now))"
+    }
+
+    /// "just now", "5 min ago", "2 hr ago", "3 days ago".
+    private static func ago(_ date: Date, now: Date) -> String {
+        let minutes = max(0, Int(now.timeIntervalSince(date) / 60))
+        if minutes < 1 { return "just now" }
+        if minutes < 60 { return "\(minutes) min ago" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours) hr ago" }
+        let days = hours / 24
+        return days == 1 ? "1 day ago" : "\(days) days ago"
     }
 
     @ViewBuilder
@@ -855,11 +871,35 @@ private struct IssueWebView: NSViewRepresentable {
             load()
             return
         }
-        // Same issue, new content (an edit, a deletion): keep the reader where they were.
-        webView.evaluateJavaScript("window.scrollY", in: nil, in: .defaultClient) { result in
-            coordinator.restoreScrollY = (try? result.get()) as? Double
-            load()
+        // Same issue, new content (opening the editor, a save, a deletion): swap the body in place.
+        // A full reload fetches every avatar and image again, which makes Edit slow to open.
+        guard let body = Self.bodyContent(of: html), let literal = Self.jsStringLiteral(body) else {
+            webView.evaluateJavaScript("window.scrollY", in: nil, in: .defaultClient) { result in
+                coordinator.restoreScrollY = (try? result.get()) as? Double
+                load()
+            }
+            return
         }
+        let script = """
+        { const y = window.scrollY; document.body.innerHTML = \(literal); window.scrollTo(0, y); }
+        \(Coordinator.fitEditorScript)
+        """
+        webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+            if case .failure = result { load() }
+        }
+    }
+
+    /// What's between `<body>` and `</body>`.
+    private static func bodyContent(of html: String) -> String? {
+        guard let start = html.range(of: "<body>"), let end = html.range(of: "</body>", options: .backwards),
+              start.upperBound <= end.lowerBound
+        else { return nil }
+        return String(html[start.upperBound..<end.lowerBound])
+    }
+
+    private static func jsStringLiteral(_ text: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: text, options: .fragmentsAllowed) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
@@ -905,8 +945,19 @@ private struct IssueWebView: NSViewRepresentable {
             decisionHandler(.allow)
         }
 
+        /// The inline editor grows with its text, so it is never taller than what's in it.
+        static let fitEditorScript = """
+        document.querySelectorAll('.editor textarea').forEach(t => {
+          const fit = () => { t.style.height = 'auto'; t.style.height = t.scrollHeight + 'px'; };
+          fit();
+          t.addEventListener('input', fit);
+          if (!t.disabled) { t.focus({ preventScroll: true }); t.setSelectionRange(t.value.length, t.value.length); }
+        });
+        """
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             applyPadding(to: webView)
+            webView.evaluateJavaScript(Self.fitEditorScript, in: nil, in: .defaultClient) { _ in }
             if let y = restoreScrollY {
                 restoreScrollY = nil
                 webView.evaluateJavaScript("window.scrollTo(0, \(y))", in: nil, in: .defaultClient) { _ in }
@@ -1687,7 +1738,7 @@ private struct MessageView<Action: View>: View {
     }
 }
 
-/// Makes the sidebar list's scroller the thin overlay kind that hides when idle, and turns off the
+/// Hides the sidebar list's scroller (it still scrolls), and turns off the
 /// list's bright accent selection highlight (rows draw a grey one themselves).
 /// Place it inside the list so it can find the list's scroll view.
 private struct SubtleScrollers: NSViewRepresentable {
@@ -1716,9 +1767,8 @@ private struct SubtleScrollers: NSViewRepresentable {
 
         private func apply() {
             guard let scrollView = enclosingScrollView else { return }
-            scrollView.scrollerStyle = .overlay
-            scrollView.autohidesScrollers = true
-            scrollView.verticalScroller?.controlSize = .small
+            scrollView.hasVerticalScroller = false
+            scrollView.hasHorizontalScroller = false
             (scrollView.documentView as? NSTableView)?.selectionHighlightStyle = .none
         }
     }

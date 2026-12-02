@@ -88,6 +88,7 @@ final class GitHubIssuesModel: ObservableObject {
                 let found = try await self.client().releases()
                 guard !Task.isCancelled else { return }
                 self.releases = Array(found.prefix(5))
+                self.saveCache()
             } catch {
                 guard !Task.isCancelled else { return }
                 self.releasesError = error.localizedDescription
@@ -196,6 +197,54 @@ final class GitHubIssuesModel: ObservableObject {
     private var closedTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
 
+    init() {
+        loadCache()
+    }
+
+    // MARK: - Cache
+
+    /// The last list and release, saved so the window opens with them while fresh data loads.
+    private struct Cache: Codable {
+        var issues: [GitHubIssue]
+        var unreadKeys: Set<String>
+        var newKeys: Set<String>
+        var releases: [GitHubRelease]
+        var savedAt: Date
+    }
+
+    private static let cacheURL: URL? = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        .appendingPathComponent(Bundle.main.bundleIdentifier ?? "Toolkit", isDirectory: true)
+        .appendingPathComponent("github-issues-cache.json")
+
+    private func loadCache() {
+        guard let url = Self.cacheURL, let data = try? Data(contentsOf: url) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let cache = try? decoder.decode(Cache.self, from: data) else { return }
+        issues = cache.issues
+        unreadKeys = cache.unreadKeys
+        newKeys = cache.newKeys
+        releases = cache.releases
+        lastRefreshed = cache.savedAt
+        selection = issues.first(where: { !newKeys.contains($0.key) })?.id
+    }
+
+    private func saveCache() {
+        guard let url = Self.cacheURL else { return }
+        let cache = Cache(
+            issues: issues, unreadKeys: unreadKeys, newKeys: newKeys,
+            releases: releases, savedAt: lastRefreshed ?? Date()
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(cache) else { return }
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try? data.write(to: url, options: .atomic)
+    }
+
     func refresh() {
         refreshTask?.cancel()
         isLoading = true
@@ -220,6 +269,7 @@ final class GitHubIssuesModel: ObservableObject {
                     !self.seenStore.hasOpened($0.key) && $0.createdAt > baseline
                 }.map(\.key))
                 self.unreadKeys = await self.findUnread(in: found, api: api)
+                self.saveCache()
                 if self.selection == nil {
                     // Leave new issues unopened so they stay in the New section.
                     self.selection = found.first(where: { !self.newKeys.contains($0.key) })?.id

@@ -382,9 +382,9 @@ enum GitHubIssueHTML {
     .action:hover { background: var(--code); color: var(--fg); text-decoration: none; }
     .action.destructive:hover { color: #ff453a; }
     .editor textarea {
-      width: 100%; min-height: 140px; resize: vertical; padding: 10px 12px; border-radius: 8px;
+      width: 100%; min-height: 60px; resize: none; overflow: hidden; padding: 10px 12px; border-radius: 8px;
       font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg);
-      background: var(--code); border: 1px solid var(--accent); outline: none;
+      background: var(--code); border: none; outline: none; field-sizing: content;
     }
     .editor-error { color: #ff453a; font-size: 12px; margin: 6px 0 0; }
     .editor-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
