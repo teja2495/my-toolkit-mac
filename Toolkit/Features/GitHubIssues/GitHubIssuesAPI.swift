@@ -257,6 +257,19 @@ final class GitHubIssuesAPI {
         return try await send("PUT", "repos/\(issue.repositoryFullName)/issues/\(issue.number)/labels", body: body)
     }
 
+    /// Sets the labels, and the title when it changes with them, in one request.
+    func updateIssue(_ issue: GitHubIssue, labels: [String], title: String?) async throws -> GitHubIssue {
+        struct Fields: Encodable {
+            let labels: [String]
+            let title: String?
+        }
+        return try await send(
+            "PATCH",
+            "repos/\(issue.repositoryFullName)/issues/\(issue.number)",
+            body: try JSONEncoder().encode(Fields(labels: labels, title: title))
+        )
+    }
+
     func createIssue(title: String, body: String, labels: [String]) async throws -> GitHubIssue {
         struct NewIssue: Encodable {
             let title: String
@@ -307,6 +320,23 @@ final class GitHubIssuesAPI {
 
     func deleteComment(_ comment: GitHubComment, on issue: GitHubIssue) async throws {
         _ = try await sendRaw("DELETE", "repos/\(issue.repositoryFullName)/issues/comments/\(comment.id)")
+    }
+
+    /// Deletes the issue for good. The REST API can't; GraphQL's deleteIssue can, for admins.
+    func deleteIssue(_ issue: GitHubIssue) async throws {
+        struct NodeID: Decodable { let nodeID: String; enum CodingKeys: String, CodingKey { case nodeID = "node_id" } }
+        let node: NodeID = try await send("GET", "repos/\(issue.repositoryFullName)/issues/\(issue.number)")
+        let request: [String: Any] = [
+            "query": "mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }",
+            "variables": ["id": node.nodeID],
+        ]
+        let data = try await sendRaw("POST", "graphql", body: try JSONSerialization.data(withJSONObject: request))
+        // GraphQL reports failures with 200 and an "errors" list.
+        if let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let errors = reply["errors"] as? [[String: Any]], !errors.isEmpty {
+            let message = errors.compactMap { $0["message"] as? String }.joined(separator: " ")
+            throw Failure.http(200, message.isEmpty ? "GitHub didn't delete the issue." : message)
+        }
     }
 
     func issueBody(for issue: GitHubIssue) async throws -> GitHubIssueBody {

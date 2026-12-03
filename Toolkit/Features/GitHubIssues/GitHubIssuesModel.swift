@@ -467,23 +467,39 @@ final class GitHubIssuesModel: ObservableObject {
     }
 
     /// Saves the labels; a change of kind label (feature, bug, …) also changes the title's prefix.
+    /// Shown at once; put back if GitHub refuses.
     func setLabels(_ names: [String], on issue: GitHubIssue) async throws {
         let before = currentCopy(of: issue)
         let oldNames = Set(before.labels.map { $0.name.lowercased() })
-        let labels = try await client().setLabels(names, on: issue)
-        var updated = currentCopy(of: issue)
-        updated.labels = labels
-        replace(updated)
-
-        let newNames = labels.map(\.name)
         let oldKind = GitHubIssueKind.kind(of: before.labels.map(\.name))
-        let added = Set(newNames.map { $0.lowercased() }).subtracting(oldNames)
-        let newKind = GitHubIssueKind.kind(of: newNames, added: added)
-        guard newKind != oldKind else { return }
-        let title = GitHubIssueKind.title(updated.title, kind: newKind)
-            .trimmingCharacters(in: .whitespaces)
-        guard !title.isEmpty, title != updated.title else { return }
-        try await updateTitle(title, on: updated)
+        let added = Set(names.map { $0.lowercased() }).subtracting(oldNames)
+        let newKind = GitHubIssueKind.kind(of: names, added: added)
+        var newTitle: String?
+        if newKind != oldKind {
+            let title = GitHubIssueKind.title(before.title, kind: newKind).trimmingCharacters(in: .whitespaces)
+            if !title.isEmpty, title != before.title { newTitle = title }
+        }
+
+        var shown = before
+        let known = availableLabels + before.labels
+        shown.labels = names.map { name in
+            known.first { $0.name == name } ?? GitHubLabel(name: name, color: "888888")
+        }
+        if let newTitle { shown.title = newTitle }
+        replace(shown)
+        do {
+            let saved = try await client().updateIssue(issue, labels: names, title: newTitle)
+            var updated = currentCopy(of: issue)
+            updated.labels = saved.labels
+            updated.title = saved.title
+            replace(updated)
+        } catch {
+            var reverted = currentCopy(of: issue)
+            reverted.labels = before.labels
+            reverted.title = before.title
+            replace(reverted)
+            throw error
+        }
     }
 
     /// Creates an issue, adds it to the top of the list and selects it.
@@ -508,51 +524,126 @@ final class GitHubIssuesModel: ObservableObject {
         seenStore.markSeen(issue.key)
     }
 
+    /// Shown at once; put back if GitHub refuses.
     func updateTitle(_ title: String, on issue: GitHubIssue) async throws {
-        _ = try await client().updateIssue(issue, title: title)
+        let oldTitle = currentCopy(of: issue).title
         var updated = currentCopy(of: issue)
         updated.title = title
         replace(updated)
+        do {
+            _ = try await client().updateIssue(issue, title: title)
+        } catch {
+            var reverted = currentCopy(of: issue)
+            reverted.title = oldTitle
+            replace(reverted)
+            throw error
+        }
     }
 
     /// Closes the issue ("completed" or "not_planned") or reopens it (`reason` nil).
+    /// Shown at once; put back if GitHub refuses.
     func setState(open: Bool, reason: String?, on issue: GitHubIssue) async throws {
-        let body = try await client().updateIssue(
-            issue,
-            state: open ? "open" : "closed",
-            stateReason: open ? nil : reason
-        )
-        var updated = currentCopy(of: issue)
-        let wasOpen = updated.isOpen
-        updated.state = body.state
-        updated.closedAt = body.state == "open" ? nil : (updated.closedAt ?? Date())
-        if wasOpen != updated.isOpen {
-            // Move it between the Open and Closed lists.
+        let before = currentCopy(of: issue)
+        let beforeBody = loadedBody(of: issue)
+        var shown = before
+        shown.state = open ? "open" : "closed"
+        shown.closedAt = open ? nil : (before.closedAt ?? Date())
+        place(shown)
+        if let body = beforeBody {
+            setLoadedBody(GitHubIssueBody(
+                state: shown.state, stateReason: open ? "reopened" : reason, body: body.body,
+                bodyHTML: body.bodyHTML, authorAssociation: body.authorAssociation
+            ), of: issue)
+        }
+        do {
+            let body = try await client().updateIssue(
+                issue,
+                state: open ? "open" : "closed",
+                stateReason: open ? nil : reason
+            )
+            var updated = currentCopy(of: issue)
+            updated.state = body.state
+            place(updated)
+            setLoadedBody(body, of: issue)
+        } catch {
+            place(before)
+            if let beforeBody { setLoadedBody(beforeBody, of: issue) }
+            throw error
+        }
+    }
+
+    /// Puts an issue in the Open or Closed list by its state, then everywhere else it's shown.
+    private func place(_ issue: GitHubIssue) {
+        let wasOpen = issues.contains { $0.id == issue.id }
+        if wasOpen != issue.isOpen {
             issues.removeAll { $0.id == issue.id }
             closedIssues.removeAll { $0.id == issue.id }
-            if updated.isOpen { issues.insert(updated, at: 0) } else { closedIssues.insert(updated, at: 0) }
+            if issue.isOpen { issues.insert(issue, at: 0) } else { closedIssues.insert(issue, at: 0) }
         }
-        replace(updated)
+        replace(issue)
+    }
+
+    private func loadedBody(of issue: GitHubIssue) -> GitHubIssueBody? {
+        if case .loaded(let loaded) = detail, loaded.issue.id == issue.id { return loaded.body }
+        return nil
+    }
+
+    private func setLoadedBody(_ body: GitHubIssueBody, of issue: GitHubIssue) {
         if case .loaded(var loaded) = detail, loaded.issue.id == issue.id {
             loaded.body = body
             detail = .loaded(loaded)
         }
     }
 
+    /// Until GitHub sends its rendering back, edited text shows as plain paragraphs.
+    private static func provisionalHTML(_ text: String) -> String {
+        let escaped = text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        return escaped
+            .components(separatedBy: "\n\n")
+            .map { "<p>" + $0.replacingOccurrences(of: "\n", with: "<br>") + "</p>" }
+            .joined()
+    }
+
+    /// Shown at once; put back if GitHub refuses.
     func updateDescription(_ text: String, on issue: GitHubIssue) async throws {
-        let body = try await client().updateIssue(issue, body: text)
-        if case .loaded(var loaded) = detail, loaded.issue.id == issue.id {
-            loaded.body = body
-            detail = .loaded(loaded)
+        let before = loadedBody(of: issue)
+        if let before {
+            setLoadedBody(GitHubIssueBody(
+                state: before.state, stateReason: before.stateReason, body: text,
+                bodyHTML: Self.provisionalHTML(text), authorAssociation: before.authorAssociation
+            ), of: issue)
+        }
+        do {
+            let body = try await client().updateIssue(issue, body: text)
+            setLoadedBody(body, of: issue)
+        } catch {
+            if let before { setLoadedBody(before, of: issue) }
+            throw error
         }
     }
 
+    /// Shown at once; put back if GitHub refuses.
     func updateComment(_ comment: GitHubComment, on issue: GitHubIssue, body: String) async throws {
-        let updated = try await client().updateComment(comment, on: issue, body: body)
-        if case .loaded(var loaded) = detail, loaded.issue.id == issue.id,
-           let index = loaded.comments.firstIndex(where: { $0.id == comment.id }) {
-            loaded.comments[index] = updated
-            detail = .loaded(loaded)
+        func show(_ shown: GitHubComment) {
+            if case .loaded(var loaded) = detail, loaded.issue.id == issue.id,
+               let index = loaded.comments.firstIndex(where: { $0.id == comment.id }) {
+                loaded.comments[index] = shown
+                detail = .loaded(loaded)
+            }
+        }
+        show(GitHubComment(
+            id: comment.id, user: comment.user, createdAt: comment.createdAt, body: body,
+            bodyHTML: Self.provisionalHTML(body), htmlURL: comment.htmlURL,
+            authorAssociation: comment.authorAssociation
+        ))
+        do {
+            show(try await client().updateComment(comment, on: issue, body: body))
+        } catch {
+            show(comment)
+            throw error
         }
     }
 
@@ -565,6 +656,14 @@ final class GitHubIssuesModel: ObservableObject {
             loaded.comments.removeAll { $0.id == comment.id }
             detail = .loaded(loaded)
         }
+    }
+
+    /// Deletes the issue on GitHub (it can't be undone), then takes it out of the lists.
+    func deleteIssue(_ issue: GitHubIssue) async throws {
+        try await client().deleteIssue(issue)
+        if selection == issue.id { selection = nil }
+        issues.removeAll { $0.id == issue.id }
+        closedIssues.removeAll { $0.id == issue.id }
     }
 
     private func currentCopy(of issue: GitHubIssue) -> GitHubIssue {

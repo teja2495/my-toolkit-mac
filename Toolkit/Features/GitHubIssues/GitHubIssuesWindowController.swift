@@ -129,6 +129,11 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
             return nil
         }
 
+        // Issue rows in the sidebar have their own menu (SwiftUI), with Delete.
+        var ancestor: NSView? = hit
+        while let current = ancestor, !(current is NSTableView) { ancestor = current.superview }
+        if ancestor != nil { return event }
+
         let model = self.model
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -374,6 +379,8 @@ private struct GitHubIssuesView: View {
     @ObservedObject var model: GitHubIssuesModel
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     @AppStorage("githubIssues.showsOther") private var showsOther = false
+    @State private var issueToDelete: GitHubIssue?
+    @State private var deleteError: String?
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -558,6 +565,43 @@ private struct GitHubIssuesView: View {
             .scrollIndicators(.never)
             // Rows glide between sections when a refresh changes what's unread or new.
             .animation(.smooth(duration: 0.28), value: listSignature)
+            .contextMenu(forSelectionType: Int.self) { ids in
+                if let id = ids.first, ids.count == 1,
+                   let issue = (model.issues + model.closedIssues).first(where: { $0.id == id }) {
+                    Button("Open on GitHub") { NSWorkspace.shared.open(issue.htmlURL) }
+                    Button("Copy Link") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(issue.htmlURL.absoluteString, forType: .string)
+                    }
+                    Divider()
+                    Button("Delete…", role: .destructive) { issueToDelete = issue }
+                }
+            }
+            .confirmationDialog(
+                "Delete this issue?",
+                isPresented: Binding(get: { issueToDelete != nil }, set: { if !$0 { issueToDelete = nil } }),
+                presenting: issueToDelete
+            ) { issue in
+                Button("Delete", role: .destructive) {
+                    Task {
+                        do {
+                            try await model.deleteIssue(issue)
+                        } catch {
+                            deleteError = error.localizedDescription
+                        }
+                    }
+                }
+            } message: { issue in
+                Text("“\(issue.title)” will be deleted from GitHub with its comments. This can't be undone.")
+            }
+            .alert(
+                "Couldn't delete the issue",
+                isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })
+            ) {
+                Button("OK") { deleteError = nil }
+            } message: {
+                Text(deleteError ?? "")
+            }
         }
     }
 
@@ -788,6 +832,12 @@ private struct IssueRow: View {
     let issue: GitHubIssue
     let isUnread: Bool
 
+    /// The one label still worth seeing in the list, while the issue is open.
+    private var agentReady: GitHubLabel? {
+        guard issue.isOpen else { return nil }
+        return issue.labels.first { $0.name.lowercased() == "agent-ready" }
+    }
+
     /// Issues you opened show "Me" instead of your login: the repository is yours.
     private var isMine: Bool {
         let owner = GitHubIssuesAPI.repository.split(separator: "/").first.map(String.init) ?? ""
@@ -804,13 +854,12 @@ private struct IssueRow: View {
 
             HStack(spacing: 5) {
                 if isMine {
-                    Text("Me")
-                        .scaledFont(10, weight: .medium)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.18)))
+                    RowTag(text: "Me", color: .secondary)
                 } else {
                     Text(issue.user.login)
+                }
+                if let agentReady {
+                    RowTag(text: agentReady.name, color: Color(githubHex: agentReady.color) ?? .secondary)
                 }
                 Spacer(minLength: 4)
                 if issue.comments > 0 {
@@ -843,6 +892,20 @@ private struct IssueRow: View {
         case ..<(86_400 * 365): return "\(Int(seconds / (86_400 * 30)))mo"
         default: return "\(Int(seconds / (86_400 * 365)))y"
         }
+    }
+}
+
+/// A small capsule beside the author in an issue row.
+private struct RowTag: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .scaledFont(10, weight: .medium)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(color.opacity(0.18)))
     }
 }
 
@@ -896,7 +959,8 @@ private struct IssueFeed: View {
                 previouslySeen: detail.previouslySeen,
                 viewer: detail.viewerLogin,
                 editor: editor,
-                minute: Int(Date().timeIntervalSince1970 / 60)
+                // Not while editing: rebuilding the page would reset the text being typed.
+                minute: editor == nil ? Int(Date().timeIntervalSince1970 / 60) : 0
             )
             if key != self.key {
                 self.key = key
@@ -1002,6 +1066,8 @@ private struct IssueFeed: View {
         } else {
             nil
         }
+        // The edit shows at once; if GitHub refuses it, the editor comes back with the text.
+        editor = nil
         Task {
             do {
                 if let comment {
@@ -1009,10 +1075,9 @@ private struct IssueFeed: View {
                 } else {
                     try await model.updateDescription(text, on: issue)
                 }
-                editor = nil
             } catch {
-                editor?.isSaving = false
-                editor?.error = error.localizedDescription
+                guard editor == nil, model.selectedIssue?.id == issue.id else { return }
+                editor = .init(target: target, text: text, error: error.localizedDescription)
             }
         }
     }
@@ -1111,6 +1176,9 @@ private struct IssueWebView: NSViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.setURLSchemeHandler(GitHubIssueImageCache.shared, forURLScheme: GitHubIssueImageCache.scheme)
+        // Inline predictions compute a suggestion on every key, which holds typed characters
+        // back until you pause in the inline editor.
+        configuration.allowsInlinePredictions = false
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
@@ -1224,12 +1292,15 @@ private struct IssueWebView: NSViewRepresentable {
             decisionHandler(.allow)
         }
 
-        /// The inline editor grows with its text, so it is never taller than what's in it.
+        /// The inline editor fits its text when it opens, then only grows. Resizing changes the
+        /// height of the whole page, so shrinking on every Backspace (or measuring on every key)
+        /// made editing lag on long issues.
         static let fitEditorScript = """
         document.querySelectorAll('.editor textarea').forEach(t => {
-          const fit = () => { t.style.height = 'auto'; t.style.height = t.scrollHeight + 'px'; };
-          fit();
-          t.addEventListener('input', fit);
+          t.style.height = t.scrollHeight + 'px';
+          t.addEventListener('input', () => {
+            if (t.scrollHeight > t.clientHeight) t.style.height = t.scrollHeight + 'px';
+          });
           if (!t.disabled) { t.focus({ preventScroll: true }); t.setSelectionRange(t.value.length, t.value.length); }
         });
         """
@@ -1505,12 +1576,15 @@ private struct IssueHeader: View {
         }
         isSavingTitle = true
         titleError = nil
+        // The title shows at once; if GitHub refuses it, editing opens again with the error.
+        isEditingTitle = false
         Task {
             do {
                 try await model.updateTitle(title, on: issue)
-                isEditingTitle = false
             } catch {
+                titleDraft = title
                 titleError = error.localizedDescription
+                isEditingTitle = true
             }
             isSavingTitle = false
         }

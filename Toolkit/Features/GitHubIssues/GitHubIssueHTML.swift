@@ -258,7 +258,7 @@ enum GitHubIssueHTML {
         let disabled = editor.isSaving ? " disabled" : ""
         return """
         <form class="editor" action="toolkit-action://save-edit" method="get">
-          <textarea name="text" autofocus\(disabled)>\(escape(editor.text))</textarea>
+          <textarea name="text" autofocus autocorrect="off" writingsuggestions="false"\(disabled)>\(escape(editor.text))</textarea>
           \(error)
           <div class="editor-buttons">
             <a class="editor-button" href="toolkit-action://cancel-edit">Cancel</a>
@@ -409,7 +409,7 @@ enum GitHubIssueHTML {
     .editor textarea {
       width: 100%; min-height: 60px; resize: none; overflow: hidden; padding: 10px 12px; border-radius: 8px;
       font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg);
-      background: var(--code); border: none; outline: none; field-sizing: content;
+      background: var(--code); border: none; outline: none;
     }
     .editor-error { color: #ff453a; font-size: 12px; margin: 6px 0 0; }
     .editor-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
