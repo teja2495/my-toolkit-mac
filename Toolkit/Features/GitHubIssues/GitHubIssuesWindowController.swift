@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import WebKit
 
@@ -14,7 +15,7 @@ extension EnvironmentValues {
     }
 }
 
-private struct ScaledFont: ViewModifier {
+struct ScaledFont: ViewModifier {
     @Environment(\.issuesTextScale) private var scale
     let size: CGFloat
     let weight: Font.Weight
@@ -24,7 +25,7 @@ private struct ScaledFont: ViewModifier {
     }
 }
 
-private extension View {
+extension View {
     func scaledFont(_ size: CGFloat, weight: Font.Weight = .regular) -> some View {
         modifier(ScaledFont(size: size, weight: weight))
     }
@@ -44,6 +45,8 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
     }
 
     let model = GitHubIssuesModel()
+    let gmail = GmailModel()
+    let state = IssuesWindowState()
 
     private init() {
         let window = NSWindow(
@@ -54,14 +57,15 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         // No title text: the issue header sits in the title bar area instead. (Hiding the title
         // outright moves the toolbar buttons to the leading edge, over the header.)
         window.title = ""
-        window.minSize = CGSize(width: 760, height: 460)
+        window.minSize = CGSize(width: 760 + IssuesWindowRoot.railWidth, height: 460)
         window.isReleasedWhenClosed = false
         // Stay open (and in the shot) when a screenshot is taken.
         window.identifier = BackgroundToolkitWindows.stayVisibleIdentifier
         window.setFrameAutosaveName("GitHubIssuesWindow")
         super.init(window: window)
-        window.contentView = NSHostingView(rootView: GitHubIssuesView(model: model))
+        window.contentView = NSHostingView(rootView: IssuesWindowRoot(github: model, gmail: gmail, state: state))
         window.delegate = self
+        fitRailToWindowButtons()
         if window.frame.origin == .zero { window.center() }
         // ⌘⇧+ and ⌘⇧− change the text size while this window is in front.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -90,9 +94,13 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
             else { return event }
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "r":
-                self.model.refreshCurrent()
+                if self.state.source == .gmail {
+                    self.gmail.refresh()
+                } else {
+                    self.model.refreshCurrent()
+                }
                 return nil
-            case "n":
+            case "n" where self.state.source == .github:
                 self.model.startNewIssue()
                 return nil
             default:
@@ -111,6 +119,15 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         else { return event }
         // Text boxes keep their own menu (cut, copy, paste).
         if hit is NSTextView || hit is NSTextField { return event }
+        if state.source == .gmail {
+            // In the open email: Archive and Delete. List rows have their own menu (SwiftUI);
+            // elsewhere there's none.
+            var view: NSView? = hit
+            while let current = view, !(current is WKWebView) { view = current.superview }
+            guard view != nil, let menu = gmailContextMenu() else { return view == nil ? event : nil }
+            NSMenu.popUpContextMenu(menu, with: event, for: hit)
+            return nil
+        }
 
         let model = self.model
         let menu = NSMenu()
@@ -146,6 +163,42 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
     }
     private var commandMonitor: Any?
 
+    /// Sizes the rail so the close, minimise and zoom buttons sit inside it, centred, with the
+    /// rail's divider just past the zoom button instead of cutting through the buttons.
+    private func fitRailToWindowButtons() {
+        guard let window,
+              let close = window.standardWindowButton(.closeButton),
+              let zoom = window.standardWindowButton(.zoomButton)
+        else { return }
+        window.layoutIfNeeded()
+        let left = close.convert(close.bounds, to: nil).minX
+        let right = zoom.convert(zoom.bounds, to: nil).maxX
+        guard left > 0, right > left else { return }
+        let width = (right + left).rounded()
+        state.railWidth = width
+        window.minSize = CGSize(width: 760 + width, height: 460)
+    }
+
+    /// Archive (or Move to Inbox) and Delete for the open conversation.
+    private func gmailContextMenu() -> NSMenu? {
+        let gmail = self.gmail
+        guard let id = gmail.selection else { return nil }
+        let menu = NSMenu()
+        if gmail.isInInbox(id) {
+            menu.addItem(ClosureMenuItem("Archive", symbol: "archivebox") {
+                gmail.perform { try await gmail.archive(id) }
+            })
+        } else {
+            menu.addItem(ClosureMenuItem("Move to Inbox", symbol: "tray.and.arrow.up") {
+                gmail.perform { try await gmail.moveToInbox(id) }
+            })
+        }
+        menu.addItem(ClosureMenuItem("Delete", symbol: "trash") {
+            gmail.perform { try await gmail.trash(id) }
+        })
+        return menu
+    }
+
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func present(filter: GitHubIssuesFilter) {
@@ -161,6 +214,7 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
             model.refreshIfStale()
         }
         model.refreshReleases(force: false)
+        if state.source == .gmail { gmail.refreshIfStale() }
         GitHubIssuesDockIcon.windowDidOpen { [weak self] in self?.window?.close() }
     }
 
@@ -172,6 +226,123 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         GitHubIssuesDockIcon.windowDidClose()
+    }
+}
+
+/// Which side of the window is showing, chosen in the rail on its left.
+@MainActor
+final class IssuesWindowState: ObservableObject {
+    enum Source: String {
+        case github
+        case gmail
+    }
+
+    private static let key = "githubIssues.source"
+
+    /// Matches the window's traffic-light buttons; measured once the window exists.
+    @Published var railWidth: CGFloat = IssuesWindowRoot.railWidth
+
+    @Published var source: Source {
+        didSet { UserDefaults.standard.set(source.rawValue, forKey: Self.key) }
+    }
+
+    init() {
+        source = UserDefaults.standard.string(forKey: Self.key).flatMap(Source.init) ?? .github
+    }
+}
+
+/// A narrow rail (GitHub, Gmail) beside whichever side is selected, like Noted's.
+private struct IssuesWindowRoot: View {
+    /// Fallback until the window buttons are measured.
+    static let railWidth: CGFloat = 84
+
+    @ObservedObject var github: GitHubIssuesModel
+    @ObservedObject var gmail: GmailModel
+    @ObservedObject var state: IssuesWindowState
+
+    var body: some View {
+        HStack(spacing: 0) {
+            rail
+                .frame(width: state.railWidth)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .overlay(alignment: .trailing) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 1)
+                }
+                .ignoresSafeArea(edges: .top)
+
+            switch state.source {
+            case .github:
+                GitHubIssuesView(model: github)
+            case .gmail:
+                GmailView(model: gmail)
+            }
+        }
+        .environment(\.issuesTextScale, github.textScale)
+    }
+
+    private var rail: some View {
+        VStack(spacing: 12) {
+            RailButton(isSelected: state.source == .github, label: "GitHub Issues", badge: github.issues.filter { github.newKeys.contains($0.key) || github.unreadKeys.contains($0.key) }.count) {
+                state.source = .github
+            } icon: {
+                Image("GitHubMark")
+                    .resizable()
+                    .frame(width: 28, height: 28)
+            }
+            RailButton(isSelected: state.source == .gmail, label: "Gmail", badge: gmail.unreadCount) {
+                state.source = .gmail
+            } icon: {
+                Image("GmailLogo")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 32, height: 24)
+            }
+        }
+        // Below the window's traffic-light buttons.
+        .padding(.top, 52)
+    }
+}
+
+private struct RailButton<Icon: View>: View {
+    let isSelected: Bool
+    let label: String
+    /// Unread count, shown as a red circle on the icon's corner; hidden at 0.
+    var badge = 0
+    let action: () -> Void
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        Button(action: action) {
+            icon()
+                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                .frame(width: 56, height: 56)
+                .background(
+                    isSelected ? Color.primary.opacity(0.1) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                )
+                .overlay(alignment: .topTrailing) {
+                    if badge > 0 {
+                        Text(badge > 99 ? "99+" : "\(badge)")
+                            .font(.system(size: 10, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, badge > 9 ? 4 : 0)
+                            .frame(minWidth: 17, minHeight: 17)
+                            .background(Capsule().fill(Color.red))
+                            // A ring in the rail's colour separates it from the icon's highlight.
+                            .overlay(Capsule().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                            .offset(x: 4, y: -3)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(duration: 0.25), value: badge)
+                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(badge > 0 ? "\(label), \(badge) unread" : label)
+        .help(label)
     }
 }
 
@@ -1111,7 +1282,7 @@ private struct IssueStateRow: View {
 }
 
 /// A menu item that runs a closure.
-private final class ClosureMenuItem: NSMenuItem {
+final class ClosureMenuItem: NSMenuItem {
     private let handler: () -> Void
 
     init(_ title: String, symbol: String, handler: @escaping () -> Void) {
@@ -1560,7 +1731,7 @@ private struct NewIssueForm: View {
 }
 
 /// Lays children out left to right, starting a new line when the next one doesn't fit.
-private struct FlowLayout: Layout {
+struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -1608,7 +1779,7 @@ private struct FlowLayout: Layout {
     }
 }
 
-private struct LabelToggleChip: View {
+struct LabelToggleChip: View {
     let label: GitHubLabel
     let isOn: Bool
     let isSaving: Bool
@@ -1793,7 +1964,7 @@ private struct CommentComposer: View {
     }
 }
 
-private struct MessageView<Action: View>: View {
+struct MessageView<Action: View>: View {
     let systemImage: String
     let title: String
     let message: String
@@ -1823,7 +1994,7 @@ private struct MessageView<Action: View>: View {
 /// Hides the sidebar list's scroller (it still scrolls), and turns off the
 /// list's bright accent selection highlight (rows draw a grey one themselves).
 /// Place it inside the list so it can find the list's scroll view.
-private struct SubtleScrollers: NSViewRepresentable {
+struct SubtleScrollers: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { ScrollerStyler() }
     func updateNSView(_ nsView: NSView, context: Context) {}
 
@@ -1856,7 +2027,7 @@ private struct SubtleScrollers: NSViewRepresentable {
     }
 }
 
-private extension Color {
+extension Color {
     init?(githubHex hex: String) {
         guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
         self.init(

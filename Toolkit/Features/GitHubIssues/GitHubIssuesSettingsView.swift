@@ -3,6 +3,16 @@ import SwiftUI
 struct GitHubIssuesSettingsView: View {
     @ObservedObject var bootstrapper: AppBootstrapper
     @State private var account: AccountState = .checking
+    @State private var gmailPassword = ""
+    @State private var hasGmailPassword = GmailKeychain.password() != nil
+    @State private var gmailCheck: GmailCheck = .idle
+
+    private enum GmailCheck: Equatable {
+        case idle
+        case checking
+        case ok
+        case failed(String)
+    }
 
     private enum AccountState: Equatable {
         case checking
@@ -52,6 +62,8 @@ struct GitHubIssuesSettingsView: View {
                     }
                 }
 
+                gmailCard
+
                 SettingsCard {
                     VStack(alignment: .leading, spacing: 0) {
                         SettingsRow(
@@ -79,6 +91,107 @@ struct GitHubIssuesSettingsView: View {
         }
         .task {
             await checkAccount()
+        }
+    }
+
+    private var gmailCard: some View {
+        SettingsCard {
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsRow(
+                    "Gmail address",
+                    description: "Shown under the envelope in the window's left rail. Reads mail over IMAP and sends replies over SMTP, straight to Google."
+                ) {
+                    TextField("you@gmail.com", text: $bootstrapper.gmailAddress)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
+                }
+
+                SettingsCardDivider()
+
+                SettingsRow(
+                    "App password",
+                    description: "Create one at myaccount.google.com/apppasswords (needs 2-Step Verification). It's stored in your keychain."
+                ) {
+                    HStack(spacing: 6) {
+                        SecureField(hasGmailPassword ? "Saved" : "xxxx xxxx xxxx xxxx", text: $gmailPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 170)
+                            .onSubmit(saveGmailPassword)
+                        Button("Save", action: saveGmailPassword)
+                            .controlSize(.small)
+                            .disabled(gmailPassword.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if hasGmailPassword {
+                            Button("Remove") {
+                                GmailKeychain.removePassword()
+                                hasGmailPassword = false
+                                gmailCheck = .idle
+                                GitHubIssuesWindowController.existing?.gmail.credentialsChanged()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                SettingsCardDivider()
+
+                SettingsRow("Connection", description: "Signs in to check the address and app password.") {
+                    HStack(spacing: 8) {
+                        gmailStatus
+                        Button("Check", action: checkGmail)
+                            .controlSize(.small)
+                            .disabled(!hasGmailPassword || bootstrapper.gmailAddress.isEmpty || gmailCheck == .checking)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var gmailStatus: some View {
+        switch gmailCheck {
+        case .idle:
+            EmptyView()
+        case .checking:
+            ProgressView().controlSize(.small)
+        case .ok:
+            HStack(spacing: 6) {
+                StatusDot(state: .active)
+                Text("Connected")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            HStack(spacing: 6) {
+                StatusDot(state: .warning)
+                Text("Failed")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .help(message)
+        }
+    }
+
+    private func saveGmailPassword() {
+        let password = gmailPassword.trimmingCharacters(in: .whitespaces)
+        guard !password.isEmpty else { return }
+        hasGmailPassword = GmailKeychain.setPassword(password)
+        gmailPassword = ""
+        GitHubIssuesWindowController.existing?.gmail.credentialsChanged()
+        if hasGmailPassword, !bootstrapper.gmailAddress.isEmpty { checkGmail() }
+    }
+
+    private func checkGmail() {
+        guard let password = GmailKeychain.password() else { return }
+        gmailCheck = .checking
+        let client = GmailClient(address: bootstrapper.gmailAddress.trimmingCharacters(in: .whitespaces), password: password)
+        Task {
+            do {
+                try await client.verify()
+                gmailCheck = .ok
+            } catch {
+                gmailCheck = .failed(error.localizedDescription)
+            }
+            await client.close()
         }
     }
 

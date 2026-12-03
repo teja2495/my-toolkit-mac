@@ -288,6 +288,14 @@ final class AppBootstrapper: ObservableObject {
         }
     }
 
+    /// The Gmail address shown in the issues window's Gmail side. The app password is in the keychain.
+    @Published var gmailAddress: String {
+        didSet {
+            UserDefaults.standard.set(gmailAddress.trimmingCharacters(in: .whitespaces), forKey: GmailModel.addressKey)
+            GitHubIssuesWindowController.existing?.gmail.credentialsChanged()
+        }
+    }
+
     private var githubIssuesFilter: GitHubIssuesFilter {
         GitHubIssuesFilter(include: githubIssuesIncludeLabels, exclude: githubIssuesExcludeLabels)
     }
@@ -342,6 +350,7 @@ final class AppBootstrapper: ObservableObject {
         openLogiDoubleClickActions = Self.loadOpenLogiActions(key: Self.openLogiDoubleClickActionKey(for:))
         githubIssuesIncludeLabels = UserDefaults.standard.string(forKey: Self.githubIssuesIncludeLabelsKey) ?? ""
         githubIssuesExcludeLabels = UserDefaults.standard.string(forKey: Self.githubIssuesExcludeLabelsKey) ?? ""
+        gmailAddress = UserDefaults.standard.string(forKey: GmailModel.addressKey) ?? ""
         restoreFeatureEnabledStates()
         if resolvedDelay != savedDelay {
             UserDefaults.standard.set(resolvedDelay, forKey: Self.dockHoverPopupDelayKey)

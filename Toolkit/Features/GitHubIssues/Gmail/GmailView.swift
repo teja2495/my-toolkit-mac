@@ -1,0 +1,1001 @@
+import AppKit
+import SwiftUI
+import WebKit
+
+/// The Gmail side of the issues window: threads on the left, the open conversation on the right.
+struct GmailView: View {
+    @ObservedObject var model: GmailModel
+    @State private var columnVisibility = NavigationSplitViewVisibility.all
+
+    var body: some View {
+        Group {
+            if model.isConfigured {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebar
+                        .toolbar(removing: .sidebarToggle)
+                        .navigationSplitViewColumnWidth(min: 300, ideal: 360, max: 480)
+                } detail: {
+                    detail
+                }
+            } else {
+                MessageView(
+                    systemImage: "envelope.badge.shield.half.filled",
+                    title: "Connect Gmail",
+                    message: "Add your Gmail address and an app password in Toolkit Settings › Quick Search Issues."
+                ) {
+                    Button("Check Again") { model.refresh() }
+                }
+            }
+        }
+        // Keeps the title bar the same height as the GitHub side.
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Color.clear.frame(width: 1, height: 1)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        .onAppear { model.refreshIfStale() }
+    }
+
+    // MARK: Sidebar
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            sidebarHeader
+                .padding(.horizontal, 10)
+            threadList
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+    }
+
+    private var sidebarHeader: some View {
+        HStack(alignment: .center, spacing: 9) {
+            Image("GmailLogo")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 26, height: 20)
+                .frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Inbox")
+                    .scaledFont(13, weight: .semibold)
+                Text(model.address)
+                    .scaledFont(11)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
+        .padding(.bottom, 8)
+    }
+
+    private var threadList: some View {
+        ZStack {
+            threadListContent
+        }
+        .animation(.easeOut(duration: 0.2), value: model.lastRefreshed == nil)
+    }
+
+    @ViewBuilder
+    private var threadListContent: some View {
+        if let error = model.errorMessage, model.threads.isEmpty {
+            MessageView(systemImage: "exclamationmark.triangle", title: "Couldn't load mail", message: error) {
+                Button("Try Again") { model.refresh() }
+            }
+        } else if model.lastRefreshed == nil, model.threads.isEmpty {
+            DelayedSpinner()
+                .transition(.opacity)
+        } else {
+            List(selection: $model.selection) {
+                Section {
+                    if model.threads.isEmpty {
+                        Text("Inbox is empty.")
+                            .scaledFont(12)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                            .selectionDisabled()
+                    }
+                    ForEach(model.threads) { thread in
+                        row(thread, isArchived: false)
+                    }
+                } header: {
+                    Text("Inbox")
+                        .background(SubtleScrollers())
+                }
+
+                Section(isExpanded: $model.showsArchived) {
+                    if model.archived.isEmpty {
+                        HStack {
+                            if model.isLoadingArchived {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Nothing archived.")
+                                    .scaledFont(12)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .selectionDisabled()
+                    }
+                    ForEach(model.archived) { thread in
+                        row(thread, isArchived: true)
+                    }
+                } header: {
+                    Text("Archive")
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollIndicators(.never)
+            .animation(.smooth(duration: 0.28), value: model.threads.map(\.id) + model.archived.map(\.id))
+            .transition(.opacity)
+        }
+    }
+
+    private func row(_ thread: GmailThreadSummary, isArchived: Bool) -> some View {
+        GmailThreadRow(
+            thread: thread,
+            isArchived: isArchived,
+            archive: { model.perform { try await model.archive(thread.id) } },
+            moveToInbox: { model.perform { try await model.moveToInbox(thread.id) } },
+            delete: { model.perform { try await model.trash(thread.id) } }
+        )
+        .tag(thread.id)
+        .listRowBackground(
+            rowBackground(for: thread)
+                .animation(.easeOut(duration: 0.15), value: model.selection == thread.id)
+                .animation(.easeOut(duration: 0.25), value: thread.isUnread)
+        )
+        .contextMenu {
+            if isArchived {
+                Button("Move to Inbox") { model.perform { try await model.moveToInbox(thread.id) } }
+            } else {
+                Button("Archive") { model.perform { try await model.archive(thread.id) } }
+            }
+            Button("Delete") { model.perform { try await model.trash(thread.id) } }
+        }
+    }
+
+    private func rowBackground(for thread: GmailThreadSummary) -> some View {
+        let fill: Color = model.selection == thread.id
+            ? Color.primary.opacity(0.1)
+            : (thread.isUnread ? Color.accentColor.opacity(0.08) : Color.clear)
+        return RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(fill)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 2)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            if model.isLoading {
+                ProgressView().controlSize(.mini)
+                    .transition(.opacity)
+            } else if model.errorMessage != nil {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help(model.errorMessage ?? "")
+                    .transition(.opacity)
+            }
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                Text(footerText(now: context.date))
+            }
+            Spacer()
+        }
+        .scaledFont(11)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .animation(.easeOut(duration: 0.2), value: model.isLoading)
+        .animation(.easeOut(duration: 0.2), value: model.errorMessage)
+    }
+
+    private func footerText(now: Date) -> String {
+        guard let date = model.lastRefreshed else { return "Loading…" }
+        let minutes = max(0, Int(now.timeIntervalSince(date) / 60))
+        let ago = minutes < 1 ? "just now" : (minutes < 60 ? "\(minutes) min ago" : "\(minutes / 60) hr ago")
+        return "Last refreshed \(ago)"
+    }
+
+    // MARK: Detail
+
+    /// Which kind of page the detail shows, so changing between them fades.
+    private var detailPhase: Int {
+        switch model.detail {
+        case .none: 0
+        case .loading: 1
+        case .failed: 2
+        case .loaded: 3
+        }
+    }
+
+    private var detail: some View {
+        ZStack {
+            detailContent
+                .transition(.opacity)
+        }
+        .animation(.easeOut(duration: 0.18), value: detailPhase)
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        switch model.detail {
+        case .none:
+            MessageView(systemImage: "envelope", title: "No email selected", message: "Pick a conversation to read it here.") {
+                EmptyView()
+            }
+        case .loading:
+            DelayedSpinner()
+        case .failed(let message):
+            MessageView(systemImage: "exclamationmark.triangle", title: "Couldn't load this email", message: message) {
+                Button("Try Again") { model.reloadDetail() }
+            }
+        case .loaded(let thread):
+            GmailThreadFeed(model: model, thread: thread)
+        }
+    }
+}
+
+/// A spinner that appears only if loading takes a moment, so quick loads don't flash one.
+private struct DelayedSpinner: View {
+    @State private var isShown = false
+
+    var body: some View {
+        ProgressView()
+            .controlSize(.small)
+            .opacity(isShown ? 1 : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task {
+                try? await Task.sleep(for: .milliseconds(180))
+                withAnimation(.easeOut(duration: 0.2)) { isShown = true }
+            }
+    }
+}
+
+// MARK: - Rows
+
+/// A conversation in the list. Hovering swaps the date for Archive (or Move to Inbox) and Delete.
+private struct GmailThreadRow: View {
+    let thread: GmailThreadSummary
+    let isArchived: Bool
+    let archive: () -> Void
+    let moveToInbox: () -> Void
+    let delete: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Text(thread.from.displayName)
+                    .scaledFont(13, weight: thread.isUnread ? .semibold : .medium)
+                    .lineLimit(1)
+                if thread.messageCount > 1 {
+                    Text("\(thread.messageCount)")
+                        .scaledFont(11)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Text(GmailFormat.shortDate(thread.date))
+                    .scaledFont(11)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .opacity(isHovering ? 0 : 1)
+                if thread.isUnread {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .frame(height: 18)
+            .animation(.easeOut(duration: 0.12), value: isHovering)
+            .animation(.easeOut(duration: 0.25), value: thread.isUnread)
+            Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
+                .scaledFont(12, weight: thread.isUnread ? .medium : .regular)
+                .foregroundStyle(thread.isUnread ? .primary : .secondary)
+                .lineLimit(2)
+            let userLabels = thread.labels.filter(GmailModel.isShown)
+            if !userLabels.isEmpty {
+                FlowLayout(spacing: 4) {
+                    ForEach(userLabels, id: \.self) { label in
+                        GmailLabelPill(name: label, isOn: true, size: 10.5)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 6)
+        // On hover the actions float over the row's right edge, centred top to bottom.
+        .overlay(alignment: .trailing) {
+            if isHovering {
+                HStack(spacing: 2) {
+                    if isArchived {
+                        rowButton("tray.and.arrow.up", help: "Move to Inbox", action: moveToInbox)
+                    } else {
+                        rowButton("archivebox", help: "Archive", action: archive)
+                    }
+                    rowButton("trash", help: "Delete", isDestructive: true, action: delete)
+                }
+                .padding(2)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08))
+                )
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovering)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+    }
+
+    private func rowButton(
+        _ symbol: String, help: String, isDestructive: Bool = false, action: @escaping () -> Void
+    ) -> some View {
+        GmailRowButton(symbol: symbol, help: help, isDestructive: isDestructive, action: action)
+    }
+}
+
+/// Archive / Delete on a hovered row: a 28pt target with its own hover fill, red for Delete.
+private struct GmailRowButton: View {
+    let symbol: String
+    let help: String
+    let isDestructive: Bool
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .scaledFont(13, weight: .medium)
+                .foregroundStyle(isHovering && isDestructive ? Color.red : (isHovering ? Color.primary : Color.secondary))
+                .frame(width: 28, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isHovering ? (isDestructive ? Color.red.opacity(0.14) : Color.primary.opacity(0.1)) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .animation(.easeOut(duration: 0.1), value: isHovering)
+        .help(help)
+    }
+}
+
+/// A label drawn the way GitHub draws them: a pill tinted with the label's colour, a thin border
+/// in that colour, and the name in a readable shade of it. Off labels (in the header's toggle
+/// row) are a quiet outline with a colour dot, so the applied ones stand out.
+private struct GmailLabelPill: View {
+    let name: String
+    let isOn: Bool
+    var isSaving = false
+    var size: CGFloat = 12
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let color = GmailFormat.color(for: name)
+        let text = colorScheme == .dark ? color.mix(with: .white, by: 0.3) : color.mix(with: .black, by: 0.35)
+        HStack(spacing: size * 0.4) {
+            if isSaving {
+                ProgressView().controlSize(.mini).frame(width: size * 0.6, height: size * 0.6)
+            } else if !isOn {
+                Circle().fill(color).frame(width: size * 0.55, height: size * 0.55)
+            }
+            Text(name)
+                .scaledFont(size, weight: .medium)
+                .foregroundStyle(isOn ? AnyShapeStyle(text) : AnyShapeStyle(.secondary))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, size * 0.75)
+        .padding(.vertical, size * 0.25)
+        .background(Capsule().fill(isOn ? color.opacity(colorScheme == .dark ? 0.18 : 0.14) : Color.clear))
+        .overlay(
+            Capsule().strokeBorder(
+                isOn ? color.opacity(colorScheme == .dark ? 0.45 : 0.4) : Color.primary.opacity(0.14),
+                lineWidth: 1
+            )
+        )
+        .contentShape(Capsule())
+    }
+}
+
+enum GmailFormat {
+    static func shortDate(_ date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        if calendar.isDate(date, equalTo: Date(), toGranularity: .year) {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return date.formatted(.dateTime.month(.abbreviated).day().year())
+    }
+
+    private static let palette = ["e5534b", "d29922", "3fb950", "2f81f7", "a371f7", "db61a2", "1f9fae", "8b949e"]
+
+    /// The same colour for a label every time.
+    static func hex(for label: String) -> String {
+        let sum = label.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF }
+        return palette[sum % palette.count]
+    }
+
+    static func color(for label: String) -> Color {
+        Color(githubHex: hex(for: label)) ?? .secondary
+    }
+}
+
+// MARK: - Thread
+
+/// The conversation, with the subject and actions floating above and the reply box below,
+/// laid out like the GitHub issue view.
+private struct GmailThreadFeed: View {
+    @ObservedObject var model: GmailModel
+    let thread: GmailThread
+    @Environment(\.issuesTextScale) private var textScale
+
+    @State private var webFrame: CGRect = .zero
+    @State private var headerBottom: CGFloat = 0
+    @State private var composerTop: CGFloat = 0
+
+    var body: some View {
+        let page = model.page(for: thread)
+        GmailWebView(
+            pageKey: page.key,
+            html: page.html,
+            threadID: thread.id,
+            openAttachment: openAttachment,
+            insets: NSEdgeInsets(
+                top: max(0, headerBottom - webFrame.minY),
+                left: 0,
+                bottom: composerTop > 0 ? max(0, webFrame.maxY - composerTop) : 0,
+                right: 0
+            ),
+            zoom: textScale
+        )
+        .ignoresSafeArea(edges: [.top, .bottom])
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { webFrame = $0 }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .top) {
+            GmailThreadHeader(model: model, thread: thread)
+                .id(thread.id)
+                .transition(.opacity)
+                .frame(maxWidth: 860, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 32)
+                .padding(.top, 15)
+                .padding(.bottom, 12)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { headerBottom = $0 }
+                .ignoresSafeArea(edges: .top)
+        }
+        .overlay(alignment: .bottom) {
+            GmailReplyComposer(model: model, thread: thread)
+                .id(thread.id)
+                .transition(.opacity)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }) { composerTop = $0 }
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .animation(.easeOut(duration: 0.18), value: thread.id)
+    }
+}
+
+extension GmailThreadFeed {
+    /// Downloads (once) and opens the attachment a chip points to. Returns an error to show on it.
+    fileprivate func openAttachment(_ url: URL) async -> String? {
+        let ids = Array(url.pathComponents.dropFirst())
+        guard ids.count == 2, let messageID = UInt64(ids[0]), let index = Int(ids[1]),
+              let message = thread.messages.first(where: { $0.id == messageID }),
+              message.attachments.indices.contains(index)
+        else { return nil }
+        do {
+            let file = try await model.attachmentFile(message.attachments[index], messageID: messageID)
+            NSWorkspace.shared.open(file)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+}
+
+private struct GmailThreadHeader: View {
+    @ObservedObject var model: GmailModel
+    let thread: GmailThread
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
+                .scaledFont(22, weight: .semibold)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+            if let person = otherPerson {
+                HStack(spacing: 5) {
+                    Text(person.displayName)
+                        .scaledFont(13, weight: .medium)
+                    if !person.name.isEmpty {
+                        Text(person.email)
+                            .scaledFont(13)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
+                .textSelection(.enabled)
+                .padding(.top, -4)
+            }
+
+            GmailLabelRow(model: model, thread: thread)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Who the conversation is with: the first sender who isn't you.
+    private var otherPerson: GmailAddress? {
+        let me = model.address.lowercased()
+        if let other = thread.messages.first(where: { $0.from.email.lowercased() != me }) { return other.from }
+        return thread.messages.first?.to.first
+    }
+}
+
+/// Your labels as tap-to-toggle chips, like the GitHub label row. Each tap saves right away.
+private struct GmailLabelRow: View {
+    @ObservedObject var model: GmailModel
+    let thread: GmailThread
+    @State private var saving: Set<String> = []
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if model.labels.contains(where: GmailModel.isShown) {
+                FlowLayout(spacing: 6) {
+                    ForEach(model.labels.filter(GmailModel.isShown), id: \.self) { name in
+                        let isOn = thread.labels.contains(name)
+                        Button {
+                            toggle(name, isOn: isOn)
+                        } label: {
+                            GmailLabelPill(name: name, isOn: isOn, isSaving: saving.contains(name))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(saving.contains(name))
+                        .help(isOn ? "Remove \(name)" : "Add \(name)")
+                    }
+                }
+                .animation(.easeOut(duration: 0.15), value: thread.labels)
+            }
+            if let error {
+                Text(error)
+                    .scaledFont(11)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: error)
+    }
+
+    private func toggle(_ name: String, isOn: Bool) {
+        saving.insert(name)
+        error = nil
+        Task {
+            do {
+                try await model.setLabel(name, on: thread.id, isOn: !isOn)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            saving.remove(name)
+        }
+    }
+}
+
+/// Reply box. ⌘↩ sends a plain-text reply in the same thread.
+private struct GmailReplyComposer: View {
+    @ObservedObject var model: GmailModel
+    let thread: GmailThread
+
+    @State private var text = ""
+    @State private var replyAll = false
+    @State private var isSending = false
+    @State private var error: String?
+    @State private var textHeight: CGFloat = 0
+    @FocusState private var isFocused: Bool
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Whom a plain reply goes to, for the placeholder.
+    private var recipientName: String {
+        let me = model.address.lowercased()
+        let last = thread.messages.last { $0.from.email.lowercased() != me } ?? thread.messages.last
+        return last?.from.displayName ?? ""
+    }
+
+    /// Reply All only matters when someone else was on the message.
+    private var hasOthers: Bool {
+        let me = model.address.lowercased()
+        guard let last = thread.messages.last(where: { $0.from.email.lowercased() != me }) else { return false }
+        return (last.to + last.cc).contains { $0.email.lowercased() != me }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 8) {
+                ZStack(alignment: .topLeading) {
+                    Text(text.isEmpty ? " " : text + " ")
+                        .scaledFont(13)
+                        .padding(.horizontal, 5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .hidden()
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { textHeight = $0 }
+                    TextEditor(text: $text)
+                        .scaledFont(13)
+                        .scrollContentBackground(.hidden)
+                        .scrollIndicators(.never)
+                        .focused($isFocused)
+                        .disabled(isSending)
+                    if text.isEmpty {
+                        Text(replyAll ? "Reply all…" : "Reply to \(recipientName)…")
+                            .scaledFont(13)
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(height: min(max(textHeight, 50), 160), alignment: .topLeading)
+                .padding(.vertical, 6)
+
+                Button(action: send) {
+                    ZStack {
+                        Circle()
+                            .fill(trimmed.isEmpty ? Color.primary.opacity(0.1) : Color.accentColor)
+                        if isSending {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .scaledFont(12, weight: .bold)
+                                .foregroundStyle(trimmed.isEmpty ? Color.secondary : Color.white)
+                        }
+                    }
+                    .frame(width: 26, height: 26)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(trimmed.isEmpty || isSending)
+                .help("Send (⌘↩)")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 5)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 17, style: .continuous).fill(Color.primary.opacity(0.05)))
+            .overlay(
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(isFocused ? 0.2 : 0.08))
+            )
+            .contentShape(Rectangle())
+            .onTapGesture { isFocused = true }
+
+            HStack(spacing: 10) {
+                if hasOthers {
+                    Toggle("Reply all", isOn: $replyAll)
+                        .toggleStyle(.checkbox)
+                        .scaledFont(11)
+                }
+                if let error {
+                    Text(error)
+                        .scaledFont(11)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.leading, 12)
+        }
+        .frame(maxWidth: 860)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 32)
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+    }
+
+    private func send() {
+        let body = trimmed
+        guard !body.isEmpty, !isSending else { return }
+        isSending = true
+        error = nil
+        Task {
+            do {
+                try await model.reply(body, to: thread, all: replyAll)
+                text = ""
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isSending = false
+        }
+    }
+}
+
+// MARK: - Web view
+
+/// The conversation's messages. Each HTML email sits in its own sandboxed frame (so its styles
+/// can't touch the page), sized to its content by a script in the app's own script world.
+private struct GmailWebView: NSViewRepresentable {
+    /// Changes only when the messages do, so redraws compare this instead of the whole page.
+    let pageKey: String
+    let html: String
+    let threadID: UInt64
+    let openAttachment: (URL) async -> String?
+    let insets: NSEdgeInsets
+    let zoom: CGFloat
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.obscuredContentInsets = NSEdgeInsetsZero
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.openAttachment = openAttachment
+        if webView.pageZoom != zoom { webView.pageZoom = zoom }
+        if coordinator.topPadding != insets.top || coordinator.bottomPadding != insets.bottom || coordinator.zoom != zoom {
+            coordinator.topPadding = insets.top
+            coordinator.bottomPadding = insets.bottom
+            coordinator.zoom = zoom
+            coordinator.applyPadding(to: webView)
+        }
+        guard coordinator.loadedKey != pageKey else { return }
+        let isSameThread = coordinator.threadID == threadID
+        coordinator.loadedKey = pageKey
+        coordinator.threadID = threadID
+        // Open at the end, where the latest message is.
+        coordinator.scrollsToEnd = true
+        // Another conversation fades in once its emails are laid out, instead of flashing.
+        coordinator.fadesIn = !isSameThread
+        if !isSameThread { webView.alphaValue = 0 }
+        let padded = html.replacingOccurrences(
+            of: "</head>",
+            with: "<style>body { \(coordinator.layoutCSS) }</style></head>"
+        )
+        webView.loadHTMLString(padded, baseURL: URL(string: "https://gmail.invalid/"))
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var loadedKey: String?
+        var threadID: UInt64?
+        var scrollsToEnd = false
+        var fadesIn = false
+        var openAttachment: ((URL) async -> String?)?
+
+        /// Marks an attachment chip as downloading (it pulses) or failed (with the reason on hover).
+        private func setChip(_ id: String, loading: Bool, error: String? = nil, in webView: WKWebView) {
+            let message = (error ?? "").replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'").replacingOccurrences(of: "\n", with: " ")
+            let script = """
+            (() => { const a = document.getElementById('\(id)'); if (!a) return;
+              a.classList.toggle('loading', \(loading)); a.classList.toggle('failed', \(error != nil));
+              if (\(error != nil)) a.title = '\(message)'; })();
+            """
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
+        }
+        var topPadding: CGFloat = 0
+        var bottomPadding: CGFloat = 0
+        var zoom: CGFloat = 1
+
+        var layoutCSS: String {
+            func px(_ points: CGFloat) -> String { String(format: "%.2fpx", points / zoom) }
+            return "padding: \(px(topPadding + 4)) \(px(32)) \(px(bottomPadding + 20)); max-width: \(px(924));"
+        }
+
+        func applyPadding(to webView: WKWebView) {
+            // Keeps the page pinned to the end if it was there, so the padding change doesn't jump it.
+            let script = """
+            (() => { if (!document.body) return; const p = document.scrollingElement || document.documentElement;
+              const pinned = p.scrollTop + window.innerHeight >= p.scrollHeight - 4;
+              document.body.style.cssText = '\(layoutCSS)'; if (pinned) p.scrollTop = p.scrollHeight; })();
+            """
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
+        }
+
+        /// Writes each email into its frame and sizes the frame to it, again whenever its images
+        /// load or a message opens. With page JavaScript off WebKit won't load `srcdoc`, so the
+        /// email travels base64-encoded in `data-mail` and this script (in the app's own script
+        /// world) writes it in. Scripts inside the email still don't run.
+        /// Measuring a frame briefly shrinks it, which would knock the page's scroll position;
+        /// each fit puts it back, staying pinned to the end when it was there (or `toEnd`).
+        static func fitFramesScript(toEnd: Bool) -> String { """
+        (() => {
+          const page = document.scrollingElement || document.documentElement;
+          const atEnd = () => page.scrollTop + window.innerHeight >= page.scrollHeight - 4;
+          const fit = f => { const pinned = atEnd(), y = page.scrollTop; try { const d = f.contentDocument; if (d && d.documentElement) { f.style.height = '0px'; f.style.height = d.documentElement.scrollHeight + 'px'; } } catch (e) {} page.scrollTop = pinned ? page.scrollHeight : y; };
+          const startedAtEnd = \(toEnd) || atEnd();
+          document.querySelectorAll('iframe.mail').forEach(f => {
+            if (!f.dataset.filled) {
+              try {
+                const d = f.contentDocument;
+                const bytes = Uint8Array.from(atob(f.dataset.mail || ''), c => c.charCodeAt(0));
+                d.open(); d.write(new TextDecoder().decode(bytes)); d.close();
+                f.dataset.filled = '1';
+                d.querySelectorAll('img').forEach(i => i.addEventListener('load', () => fit(f)));
+                const details = f.closest('details');
+                if (details) details.addEventListener('toggle', () => fit(f));
+              } catch (e) {}
+            }
+            fit(f);
+          });
+          if (startedAtEnd) page.scrollTop = page.scrollHeight;
+        })();
+        """ }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            // Attachment chips: downloaded and opened only when clicked.
+            if let url = navigationAction.request.url, url.scheme == GmailHTML.attachmentScheme {
+                decisionHandler(.cancel)
+                // Only the page's own chips, not links inside an email.
+                guard navigationAction.targetFrame?.isMainFrame == true, let open = openAttachment else { return }
+                let chip = "att-" + url.pathComponents.dropFirst().joined(separator: "-")
+                setChip(chip, loading: true, in: webView)
+                Task { @MainActor [weak webView] in
+                    let error = await open(url)
+                    guard let webView else { return }
+                    self.setChip(chip, loading: false, error: error, in: webView)
+                }
+                return
+            }
+            // Links (in the page or inside an email) open in the browser.
+            if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                NSWorkspace.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        /// Links with target="_blank" ask for a new window; open them in the browser instead.
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url { NSWorkspace.shared.open(url) }
+            return nil
+        }
+
+        /// Never leaves the page hidden if it didn't load.
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            fadesIn = false
+            webView.alphaValue = 1
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            fadesIn = false
+            webView.alphaValue = 1
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            applyPadding(to: webView)
+            let scroll = scrollsToEnd
+            scrollsToEnd = false
+            let fade = fadesIn
+            fadesIn = false
+            for delay in [0.0, 0.4, 1.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    // Sized and scrolled in one step, then faded in, so nothing jumps on screen.
+                    let script = Self.fitFramesScript(toEnd: scroll && delay == 0)
+                    webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in
+                        guard fade, delay == 0 else { return }
+                        NSAnimationContext.runAnimationGroup { context in
+                            context.duration = 0.2
+                            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                            webView.animator().alphaValue = 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - HTML
+
+enum GmailHTML {
+    static func page(for thread: GmailThread) -> String {
+        // Every message starts open; click a header to fold one.
+        let posts = thread.messages.map { post($0, isOpen: true) }.joined(separator: "\n")
+        return """
+        <!DOCTYPE html>
+        <html><head><meta charset="utf-8">
+        <style>\(css)</style>
+        </head><body>
+        \(posts.isEmpty ? "<p class=\"empty\">This conversation has no messages.</p>" : posts)
+        </body></html>
+        """
+    }
+
+    private static func post(_ message: GmailMessage, isOpen: Bool) -> String {
+        let name = GmailMIME.escape(message.from.displayName)
+        let initial = GmailMIME.escape(String(message.from.displayName.prefix(1)).uppercased())
+        let color = GmailFormat.hex(for: message.from.email)
+        let date = message.date.formatted(date: .abbreviated, time: .shortened)
+        let content: String
+        if message.isPlainText {
+            content = "<div class=\"plain\">\(message.html)</div>"
+        } else {
+            let frameDoc = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>\(frameCSS)</style></head><body>\(message.html)</body></html>"
+            content = "<iframe class=\"mail\" sandbox=\"allow-same-origin allow-popups\" data-mail=\"\(Data(frameDoc.utf8).base64EncodedString())\"></iframe>"
+        }
+        let chips = message.attachments.enumerated().map { index, attachment in
+            attachmentChip(attachment, messageID: message.id, index: index)
+        }
+        let attachments = chips.isEmpty ? "" : "<div class=\"attachments\">\(chips.joined())</div>"
+        return """
+        <details class="post"\(isOpen ? " open" : "")>
+          <summary>
+            <span class="avatar" style="background:#\(color)">\(initial)</span>
+            <span class="who"><b>\(name)</b></span>
+            <span class="date">\(GmailMIME.escape(date))</span>
+          </summary>
+          <div class="content">\(content)\(attachments)</div>
+        </details>
+        """
+    }
+
+    static let attachmentScheme = "toolkit-attachment"
+
+    /// A chip that downloads and opens the attachment when clicked.
+    private static func attachmentChip(_ attachment: GmailAttachment, messageID: UInt64, index: Int) -> String {
+        let name = GmailMIME.escape(attachment.name)
+        let size = ByteCountFormatter.string(fromByteCount: Int64(attachment.approximateSize), countStyle: .file)
+        let inner = "<span class=\"icon\">📎</span><span class=\"name\">\(name)</span><span class=\"size\">\(size)</span>"
+        guard !attachment.section.isEmpty else { return "<span class=\"att\">\(inner)</span>" }
+        return """
+        <a class="att" id="att-\(messageID)-\(index)" href="\(attachmentScheme)://open/\(messageID)/\(index)" title="Open \(name)">\(inner)</a>
+        """
+    }
+
+    private static let css = """
+    :root { color-scheme: light dark; }
+    html, body { margin: 0; }
+    body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; color: #1f2328; margin: 0 auto; box-sizing: border-box; }
+    @media (prefers-color-scheme: dark) { body { color: #e6edf3; } }
+    .post { border: 1px solid rgba(127,127,127,.22); border-radius: 12px; margin: 0 0 12px; overflow: hidden; }
+    summary { list-style: none; display: flex; align-items: center; gap: 10px; padding: 10px 14px; cursor: default; }
+    summary::-webkit-details-marker { display: none; }
+    .post[open] summary { border-bottom: 1px solid rgba(127,127,127,.14); }
+    .avatar { flex: none; width: 28px; height: 28px; border-radius: 50%; color: #fff; font-weight: 600; display: flex; align-items: center; justify-content: center; }
+    .who { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .date { color: rgba(127,127,127,1); font-size: 12px; }
+    .date { flex: none; }
+    .content { padding: 12px 14px 14px; }
+    .plain { white-space: pre-wrap; word-wrap: break-word; line-height: 1.5; }
+    a { color: #2f81f7; }
+    iframe.mail { width: 100%; height: 160px; border: 0; display: block; background: #fff; border-radius: 8px; }
+    .attachments { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .att { display: inline-flex; align-items: center; gap: 6px; max-width: 340px; font-size: 12px; padding: 4px 11px 4px 9px; border-radius: 99px; background: rgba(127,127,127,.12); color: inherit; text-decoration: none; transition: background .15s ease, opacity .2s ease, transform .15s ease; }
+    a.att:hover { background: rgba(127,127,127,.22); }
+    a.att:active { transform: scale(.97); }
+    .att .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .att .size { flex: none; color: rgba(127,127,127,1); font-size: 11px; }
+    .att.loading { animation: att-pulse 1.1s ease-in-out infinite; pointer-events: none; }
+    .att.failed { background: rgba(229,83,75,.16); }
+    @keyframes att-pulse { 50% { opacity: .45; } }
+    .empty { color: rgba(127,127,127,1); }
+    """
+
+    private static let frameCSS = """
+    html { overflow-x: auto; overflow-y: hidden; }
+    body { margin: 10px 12px; font: 14px -apple-system, sans-serif; color: #222; background: #fff; word-wrap: break-word; }
+    img { max-width: 100%; height: auto; }
+    """
+}
