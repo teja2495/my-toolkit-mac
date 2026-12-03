@@ -788,20 +788,30 @@ private struct IssueRow: View {
     let issue: GitHubIssue
     let isUnread: Bool
 
+    /// Issues you opened show "Me" instead of your login: the repository is yours.
+    private var isMine: Bool {
+        let owner = GitHubIssuesAPI.repository.split(separator: "/").first.map(String.init) ?? ""
+        return issue.user.login.caseInsensitiveCompare(owner) == .orderedSame
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(issue.title)
                 .scaledFont(13, weight: isUnread ? .semibold : .medium)
                 .lineLimit(2)
                 .lineSpacing(1.5)
-                .foregroundStyle(.primary)
+                .foregroundStyle(.primary.opacity(isUnread ? 0.9 : 0.78))
 
             HStack(spacing: 5) {
-                Text("#\(issue.number)")
-                    .monospacedDigit()
-                Text("·")
-                    .foregroundStyle(.tertiary)
-                Text(issue.user.login)
+                if isMine {
+                    Text("Me")
+                        .scaledFont(10, weight: .medium)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.secondary.opacity(0.18)))
+                } else {
+                    Text(issue.user.login)
+                }
                 Spacer(minLength: 4)
                 if issue.comments > 0 {
                     Label("\(issue.comments)", systemImage: "bubble.left")
@@ -820,16 +830,6 @@ private struct IssueRow: View {
             .scaledFont(11)
             .foregroundStyle(.secondary)
             .lineLimit(1)
-
-            // Labels only matter while an issue is open.
-            if issue.isOpen, !issue.labels.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(issue.labels) { label in
-                        LabelChip(label: label)
-                    }
-                }
-                .padding(.top, 1)
-            }
         }
         .padding(.vertical, 7)
     }
@@ -843,25 +843,6 @@ private struct IssueRow: View {
         case ..<(86_400 * 365): return "\(Int(seconds / (86_400 * 30)))mo"
         default: return "\(Int(seconds / (86_400 * 365)))y"
         }
-    }
-}
-
-private struct LabelChip: View {
-    let label: GitHubLabel
-    var size: CGFloat = 10
-
-    var body: some View {
-        let color = Color(githubHex: label.color) ?? .secondary
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: size * 0.6, height: size * 0.6)
-            Text(label.name)
-                .scaledFont(size, weight: .medium)
-                .foregroundStyle(.primary.opacity(0.75))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, size * 0.7)
-        .padding(.vertical, size * 0.25)
-        .background(Capsule().fill(color.opacity(0.16)))
     }
 }
 
