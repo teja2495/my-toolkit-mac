@@ -901,7 +901,7 @@ private struct GmailWebView: NSViewRepresentable {
         let isSameThread = coordinator.threadID == threadID
         coordinator.loadedKey = pageKey
         coordinator.threadID = threadID
-        // Open at the end, where the latest message is.
+        // Open at the start of the latest message.
         coordinator.scrollsToEnd = true
         // Another conversation fades in once its emails are laid out, instead of flashing.
         coordinator.fadesIn = !isSameThread
@@ -954,13 +954,14 @@ private struct GmailWebView: NSViewRepresentable {
         /// email travels base64-encoded in `data-mail` and this script (in the app's own script
         /// world) writes it in. Scripts inside the email still don't run.
         /// Measuring a frame briefly shrinks it, which would knock the page's scroll position;
-        /// each fit puts it back, staying pinned to the end when it was there (or `toEnd`).
-        static func fitFramesScript(toEnd: Bool) -> String { """
+        /// each fit puts it back, staying pinned to the end when it was there. `toLatest` scrolls
+        /// so the latest message starts just below the header.
+        static func fitFramesScript(toLatest: Bool) -> String { """
         (() => {
           const page = document.scrollingElement || document.documentElement;
           const atEnd = () => page.scrollTop + window.innerHeight >= page.scrollHeight - 4;
           const fit = f => { const pinned = atEnd(), y = page.scrollTop; try { const d = f.contentDocument; if (d && d.documentElement) { f.style.height = '0px'; f.style.height = d.documentElement.scrollHeight + 'px'; } } catch (e) {} page.scrollTop = pinned ? page.scrollHeight : y; };
-          const startedAtEnd = \(toEnd) || atEnd();
+          const startedAtEnd = atEnd();
           document.querySelectorAll('iframe.mail').forEach(f => {
             if (!f.dataset.filled) {
               try {
@@ -975,7 +976,11 @@ private struct GmailWebView: NSViewRepresentable {
             }
             fit(f);
           });
-          if (startedAtEnd) page.scrollTop = page.scrollHeight;
+          const posts = document.querySelectorAll('.post'), latest = posts[posts.length - 1];
+          if (\(toLatest) && latest) {
+            const pad = parseFloat(getComputedStyle(document.body).paddingTop) || 0;
+            page.scrollTop = latest.getBoundingClientRect().top + page.scrollTop - pad;
+          } else if (startedAtEnd) page.scrollTop = page.scrollHeight;
         })();
         """ }
 
@@ -1038,7 +1043,7 @@ private struct GmailWebView: NSViewRepresentable {
             for delay in [0.0, 0.4, 1.5] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                     // Sized and scrolled in one step, then faded in, so nothing jumps on screen.
-                    let script = Self.fitFramesScript(toEnd: scroll && delay == 0)
+                    let script = Self.fitFramesScript(toLatest: scroll && delay < 1)
                     webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in
                         guard fade, delay == 0 else { return }
                         NSAnimationContext.runAnimationGroup { context in

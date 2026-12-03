@@ -174,7 +174,8 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         let left = close.convert(close.bounds, to: nil).minX
         let right = zoom.convert(zoom.bounds, to: nil).maxX
         guard left > 0, right > left else { return }
-        let width = (right + left).rounded()
+        // A little narrower than the buttons' margin on both sides.
+        let width = (right + left * 0.6).rounded()
         state.railWidth = width
         window.minSize = CGSize(width: 760 + width, height: 460)
     }
@@ -254,7 +255,7 @@ final class IssuesWindowState: ObservableObject {
 /// A narrow rail (GitHub, Gmail) beside whichever side is selected, like Noted's.
 private struct IssuesWindowRoot: View {
     /// Fallback until the window buttons are measured.
-    static let railWidth: CGFloat = 84
+    static let railWidth: CGFloat = 76
 
     @ObservedObject var github: GitHubIssuesModel
     @ObservedObject var gmail: GmailModel
@@ -312,7 +313,7 @@ private struct IssuesWindowRoot: View {
             } icon: {
                 Image("GitHubMark")
                     .resizable()
-                    .frame(width: 28, height: 28)
+                    .frame(width: 24, height: 24)
             }
             RailButton(isSelected: state.source == .gmail, label: "Gmail", badge: gmail.unreadCount) {
                 state.source = .gmail
@@ -320,7 +321,7 @@ private struct IssuesWindowRoot: View {
                 Image("GmailLogo")
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 32, height: 24)
+                    .frame(width: 28, height: 21)
             }
         }
         // Below the window's traffic-light buttons.
@@ -340,10 +341,10 @@ private struct RailButton<Icon: View>: View {
         Button(action: action) {
             icon()
                 .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                .frame(width: 56, height: 56)
+                .frame(width: 48, height: 48)
                 .background(
                     isSelected ? Color.primary.opacity(0.1) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                 )
                 .overlay(alignment: .topTrailing) {
                     if badge > 0 {
@@ -361,7 +362,7 @@ private struct RailButton<Icon: View>: View {
                     }
                 }
                 .animation(.spring(duration: 0.25), value: badge)
-                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(badge > 0 ? "\(label), \(badge) unread" : label)
@@ -975,6 +976,10 @@ private struct IssueFeed: View {
                 IssueStateRow(model: model, detail: detail, leading: 29 + max(0, (paneWidth - 924) / 2))
             }
             .sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .primaryAction) {
+                IssueStateActions(model: model, detail: detail)
+                    .id(detail.issue.id)
+            }
         }
         .confirmationDialog(
             "Delete this comment?",
@@ -1280,7 +1285,7 @@ private struct Avatar: View {
     }
 }
 
-/// [Open ▾] #12 · someone opened 2 days ago — shown in the toolbar so the badge can be clicked.
+/// [Open] #12 · someone opened 2 days ago, in the toolbar, lined up with the title.
 private struct IssueStateRow: View {
     @ObservedObject var model: GitHubIssuesModel
     let detail: GitHubIssuesModel.Detail
@@ -1289,7 +1294,7 @@ private struct IssueStateRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            IssueStateMenu(model: model, detail: detail)
+            IssueStateBadge(detail: detail)
             Text("#\(detail.issue.number)")
                 .scaledFont(12, weight: .medium)
                 .foregroundStyle(.secondary)
@@ -1320,12 +1325,9 @@ final class ClosureMenuItem: NSMenuItem {
     @objc private func run() { handler() }
 }
 
-/// The Open / Closed badge. Clicking it closes the issue as done or not planned, or reopens it.
-private struct IssueStateMenu: View {
-    @ObservedObject var model: GitHubIssuesModel
+/// The Open / Closed / Not Planned badge. Changing it is done with the toolbar buttons.
+private struct IssueStateBadge: View {
     let detail: GitHubIssuesModel.Detail
-    @State private var isSaving = false
-    @State private var error: String?
 
     private var isNotPlanned: Bool { !detail.isOpen && detail.body.stateReason == "not_planned" }
 
@@ -1339,27 +1341,65 @@ private struct IssueStateMenu: View {
     }
 
     var body: some View {
-        Button(action: showMenu) {
-            HStack(spacing: 4) {
-                if isSaving {
-                    ProgressView().controlSize(.mini).tint(.white)
-                }
-                Text(title)
-                    .scaledFont(11, weight: .semibold)
-                Image(systemName: "chevron.down")
-                    .scaledFont(8, weight: .bold)
-                    .opacity(0.8)
-            }
+        Text(title)
+            .scaledFont(11, weight: .semibold)
             .foregroundStyle(.white)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
             .background(Capsule().fill(color))
-            .contentShape(Capsule())
+            .fixedSize()
+    }
+}
+
+/// The two ways the issue can go from its current state, as toolbar buttons:
+/// open → Done, Not Planned; done → Reopen, Not Planned; not planned → Reopen, Done.
+private struct IssueStateActions: View {
+    @ObservedObject var model: GitHubIssuesModel
+    let detail: GitHubIssuesModel.Detail
+
+    private struct Action: Identifiable {
+        let title: String
+        let symbol: String
+        let open: Bool
+        let reason: String?
+        var id: String { title }
+    }
+
+    private static let reopen = Action(title: "Reopen", symbol: "arrow.uturn.backward.circle", open: true, reason: nil)
+    private static let done = Action(title: "Done", symbol: "checkmark.circle", open: false, reason: "completed")
+    private static let notPlanned = Action(title: "Not Planned", symbol: "nosign", open: false, reason: "not_planned")
+
+    private var actions: [Action] {
+        if detail.isOpen { return [Self.done, Self.notPlanned] }
+        if detail.body.stateReason == "not_planned" { return [Self.reopen, Self.done] }
+        return [Self.reopen, Self.notPlanned]
+    }
+
+    @State private var saving: String?
+    @State private var error: String?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(actions) { action in
+                if action.id != actions.first?.id {
+                    Divider().frame(height: 16)
+                }
+                Button {
+                    change(action)
+                } label: {
+                    HStack(spacing: 6) {
+                        if saving == action.id {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: action.symbol)
+                        }
+                        Text(action.title)
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .disabled(saving != nil)
+            }
         }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .disabled(isSaving)
-        .help(detail.isOpen ? "Close this issue" : "Reopen or change how it was closed")
         .alert("Couldn't change the issue", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -1367,36 +1407,15 @@ private struct IssueStateMenu: View {
         }
     }
 
-    private func showMenu() {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        if !detail.isOpen {
-            menu.addItem(ClosureMenuItem("Reopen", symbol: "arrow.uturn.backward.circle") {
-                change(open: true, reason: nil)
-            })
-            menu.addItem(.separator())
-        }
-        let doneCurrent = !detail.isOpen && !isNotPlanned
-        let done = ClosureMenuItem("Done", symbol: "checkmark.circle") { change(open: false, reason: "completed") }
-        done.state = doneCurrent ? .on : .off
-        done.isEnabled = !doneCurrent
-        menu.addItem(done)
-        let notPlanned = ClosureMenuItem("Not Planned", symbol: "nosign") { change(open: false, reason: "not_planned") }
-        notPlanned.state = isNotPlanned ? .on : .off
-        notPlanned.isEnabled = !isNotPlanned
-        menu.addItem(notPlanned)
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-    }
-
-    private func change(open: Bool, reason: String?) {
-        isSaving = true
+    private func change(_ action: Action) {
+        saving = action.id
         Task {
             do {
-                try await model.setState(open: open, reason: reason, on: detail.issue)
+                try await model.setState(open: action.open, reason: action.reason, on: detail.issue)
             } catch {
                 self.error = error.localizedDescription
             }
-            isSaving = false
+            saving = nil
         }
     }
 }
@@ -1817,17 +1836,18 @@ struct LabelToggleChip: View {
                     .scaledFont(8, weight: .heavy)
                     .foregroundStyle(color)
             } else {
-                Circle().fill(color.opacity(0.45)).frame(width: 6, height: 6)
+                // Off: a quiet outline with a colour dot, like the Gmail labels.
+                Circle().fill(color).frame(width: 6, height: 6)
             }
             Text(label.name)
-                .scaledFont(11, weight: isOn ? .semibold : .regular)
-                .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+                .scaledFont(11, weight: isOn ? .semibold : .medium)
+                .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .lineLimit(1)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 3.5)
-        .background(Capsule().fill(isOn ? color.opacity(0.24) : Color.primary.opacity(0.045)))
-        .overlay(Capsule().strokeBorder(isOn ? color.opacity(0.6) : Color.clear))
+        .background(Capsule().fill(isOn ? color.opacity(0.24) : Color.clear))
+        .overlay(Capsule().strokeBorder(isOn ? color.opacity(0.6) : Color.primary.opacity(0.14), lineWidth: 1))
         .contentShape(Capsule())
     }
 }
