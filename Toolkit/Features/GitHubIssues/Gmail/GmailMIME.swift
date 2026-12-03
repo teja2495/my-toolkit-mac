@@ -195,6 +195,7 @@ nonisolated enum GmailMIME {
         var html: String?
         var text: String?
         var images: [String: String] = [:]
+        var inlineImages: [String: GmailAttachment] = [:]
         var attachments: [GmailAttachment] = []
 
         func walk(_ part: Part, depth: Int) {
@@ -215,6 +216,10 @@ nonisolated enum GmailMIME {
             if let id = part.header("content-id"), type.hasPrefix("image/") {
                 let cid = id.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
                 images[cid] = "data:\(type);base64,\(decoded(part).base64EncodedString())"
+                inlineImages[cid] = GmailAttachment(
+                    uid: 0, section: "", name: filename ?? "image.\(type.dropFirst("image/".count))",
+                    mimeType: type, encoding: "", encodedSize: part.body.count
+                )
                 if disposition != "attachment" { return }
             }
             let isAttachment = disposition == "attachment" || (filename != nil && !type.hasPrefix("text/"))
@@ -234,7 +239,10 @@ nonisolated enum GmailMIME {
         }
 
         walk(split(raw), depth: 0)
-        return compose(html: html, text: text, images: images, attachments: attachments, stripsQuote: stripsQuote)
+        return compose(
+            html: html, text: text, images: images, inlineImages: inlineImages,
+            attachments: attachments, stripsQuote: stripsQuote
+        )
     }
 
     /// Builds the shown body from the message's text parts and inline images (cid → data URI).
@@ -243,9 +251,11 @@ nonisolated enum GmailMIME {
         html: String?,
         text: String?,
         images: [String: String],
+        inlineImages: [String: GmailAttachment] = [:],
         attachments: [GmailAttachment],
         stripsQuote: Bool
     ) -> Body {
+        var attachments = attachments
         var html = html
         var text = text
         if stripsQuote {
@@ -269,6 +279,25 @@ nonisolated enum GmailMIME {
             if !cut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = cut }
         }
 
+        // Inline images too big to embed are listed as attachments; their empty <img> tags
+        // shouldn't make a personal note look like designed mail.
+        if let full = html {
+            html = withoutMissingImages(full, available: Set(images.keys))
+        }
+        // A note with pictures pasted into it still reads as text: the pictures move to the
+        // attachments, in the order they appeared.
+        if let full = html, !images.isEmpty {
+            let textOnly = withoutMissingImages(full, available: [])
+            if isSimple(textOnly) {
+                let shown = images.keys
+                    .compactMap { cid in full.range(of: "cid:\(cid)").map { (cid, $0.lowerBound) } }
+                    .sorted { $0.1 < $1.1 }
+                    .compactMap { inlineImages[$0.0] }
+                attachments = shown + attachments
+                html = textOnly
+            }
+        }
+
         // A personal note is read as text on the page; only designed mail (images, table
         // layouts, coloured backgrounds) keeps its own look in a frame.
         if var html, !isSimple(html) {
@@ -281,7 +310,7 @@ nonisolated enum GmailMIME {
             ?? html.map(plainText(fromHTML:))
             ?? ""
         let plain = escape(tidied(source))
-        return Body(html: linkified(plain), isPlainText: true, attachments: attachments)
+        return Body(html: emphasized(linkified(plain)), isPlainText: true, attachments: attachments)
     }
 
     /// The HTML up to where Gmail, Apple Mail, Outlook or Thunderbird start the quoted message,
@@ -373,6 +402,21 @@ nonisolated enum GmailMIME {
     /// HTML with nothing that plain text would lose but links and emphasis. A signature's small
     /// layout table or a white background doesn't count as design; pictures, coloured backgrounds
     /// and real table layouts do.
+    /// The HTML without `<img src="cid:…">` tags whose image wasn't downloaded.
+    static func withoutMissingImages(_ html: String, available: Set<String>) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<img\b[^>]*\bsrc\s*=\s*["']?cid:([^"'\s>]+)[^>]*>"#, options: .caseInsensitive
+        ) else { return html }
+        let ns = html as NSString
+        var result = html
+        for match in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let cid = ns.substring(with: match.range(at: 1))
+            guard !available.contains(cid), let range = Range(match.range, in: result) else { continue }
+            result.removeSubrange(range)
+        }
+        return result
+    }
+
     static func isSimple(_ html: String) -> Bool {
         let lower = html.lowercased()
         let designMarkers = ["<img", "bgcolor", "background-image", "url(", "<svg", "<video", "<form"]
@@ -574,6 +618,17 @@ nonisolated enum GmailMIME {
     }
 
     /// Makes bare http(s) links in escaped plain text clickable.
+    /// `*text*` in bold, the way Gmail marks bold in plain text. The stars must hug the words,
+    /// so bullets ("* item") and arithmetic ("2 * 3") stay as they are.
+    private static func emphasized(_ escaped: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])"#) else { return escaped }
+        let ns = escaped as NSString
+        return regex.stringByReplacingMatches(
+            in: escaped, range: NSRange(location: 0, length: ns.length),
+            withTemplate: "<b>$1</b>"
+        )
+    }
+
     private static func linkified(_ escaped: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>"()]*[^\s<>"().,;:!?']"#) else { return escaped }
         let ns = escaped as NSString

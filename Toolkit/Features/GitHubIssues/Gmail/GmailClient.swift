@@ -33,6 +33,9 @@ nonisolated struct GmailMessage: Identifiable, Hashable, Sendable, Codable {
     var attachments: [GmailAttachment]
     var labels: [String]
     var wasUnread: Bool
+
+    /// A Gmail emoji reaction ("… reacted via Gmail"), which links to Gmail's reaction campaign.
+    var isReaction: Bool { html.contains("utm_campaign=emojireactionemail") }
 }
 
 nonisolated struct GmailThread: Sendable, Codable {
@@ -227,9 +230,21 @@ actor GmailClient {
                         let decoded = GmailMIME.decodeTransfer(data, encoding: image.encoding)
                         images[cid] = "data:\(image.mimeType);base64,\(decoded.base64EncodedString())"
                     }
+                    var inlineImages: [String: GmailAttachment] = [:]
+                    for image in plan.images {
+                        guard let cid = image.contentID else { continue }
+                        inlineImages[cid] = GmailAttachment(
+                            uid: item.uid,
+                            section: image.section,
+                            name: image.filename ?? "image.\(image.subtype)",
+                            mimeType: image.mimeType,
+                            encoding: image.encoding,
+                            encodedSize: image.size
+                        )
+                    }
                     body = GmailMIME.compose(
                         html: text(plan.html), text: text(plan.text), images: images,
-                        attachments: plan.attachments, stripsQuote: stripsQuote
+                        inlineImages: inlineImages, attachments: plan.attachments, stripsQuote: stripsQuote
                     )
                 } else {
                     body = GmailMIME.body(of: parts[item.uid]?.section("") ?? Data(), stripsQuote: stripsQuote)

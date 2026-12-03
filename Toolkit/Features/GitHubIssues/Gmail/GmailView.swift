@@ -6,6 +6,8 @@ import WebKit
 struct GmailView: View {
     @ObservedObject var model: GmailModel
     @State private var columnVisibility = NavigationSplitViewVisibility.all
+    /// A picture opened from an attachment, shown over the whole window, sidebar included.
+    @State private var preview: GmailImagePreview.Item?
 
     var body: some View {
         Group {
@@ -17,6 +19,14 @@ struct GmailView: View {
                 } detail: {
                     detail
                 }
+                .overlay {
+                    if let preview {
+                        GmailImagePreview(item: preview) { self.preview = nil }
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.easeOut(duration: 0.15), value: preview?.id)
+                .onChange(of: model.selection) { preview = nil }
             } else {
                 MessageView(
                     systemImage: "envelope.badge.shield.half.filled",
@@ -232,7 +242,7 @@ struct GmailView: View {
                 Button("Try Again") { model.reloadDetail() }
             }
         case .loaded(let thread):
-            GmailThreadFeed(model: model, thread: thread)
+            GmailThreadFeed(model: model, thread: thread, preview: $preview)
         }
     }
 }
@@ -421,8 +431,11 @@ enum GmailFormat {
         return palette[sum % palette.count]
     }
 
+    /// Labels whose colour means something: bugs red, fixed green.
+    private static let fixedLabelHex = ["bug": "e5534b", "fixed": "3fb950"]
+
     static func color(for label: String) -> Color {
-        Color(githubHex: hex(for: label)) ?? .secondary
+        Color(githubHex: fixedLabelHex[label.lowercased()] ?? hex(for: label)) ?? .secondary
     }
 }
 
@@ -438,6 +451,7 @@ private struct GmailThreadFeed: View {
     @State private var webFrame: CGRect = .zero
     @State private var headerBottom: CGFloat = 0
     @State private var composerTop: CGFloat = 0
+    @Binding var preview: GmailImagePreview.Item?
 
     var body: some View {
         let page = model.page(for: thread)
@@ -491,12 +505,83 @@ extension GmailThreadFeed {
               message.attachments.indices.contains(index)
         else { return nil }
         do {
-            let file = try await model.attachmentFile(message.attachments[index], messageID: messageID)
-            NSWorkspace.shared.open(file)
+            let attachment = message.attachments[index]
+            let file = try await model.attachmentFile(attachment, messageID: messageID)
+            let type = attachment.mimeType.lowercased()
+            if type.hasPrefix("image/"), let image = NSImage(contentsOf: file) {
+                // Pictures open here, over the conversation.
+                preview = GmailImagePreview.Item(name: attachment.name, image: image)
+            } else {
+                // Videos and other files are saved to the Desktop and shown in Finder.
+                let saved = try Self.copyToDesktop(file)
+                NSWorkspace.shared.activateFileViewerSelecting([saved])
+            }
             return nil
         } catch {
             return error.localizedDescription
         }
+    }
+}
+
+extension GmailThreadFeed {
+    /// Copies a file onto the Desktop, adding " 2", " 3"… to the name if one is already there.
+    fileprivate static func copyToDesktop(_ file: URL) throws -> URL {
+        let fileManager = FileManager.default
+        let folder = fileManager.urls(for: .desktopDirectory, in: .userDomainMask)[0]
+        let base = file.deletingPathExtension().lastPathComponent
+        let ext = file.pathExtension
+        var target = folder.appendingPathComponent(file.lastPathComponent)
+        var number = 2
+        while fileManager.fileExists(atPath: target.path) {
+            let name = "\(base) \(number)" + (ext.isEmpty ? "" : ".\(ext)")
+            target = folder.appendingPathComponent(name)
+            number += 1
+        }
+        try fileManager.copyItem(at: file, to: target)
+        return target
+    }
+}
+
+/// A picture from an email, shown over the conversation. Click outside it or press Escape to close.
+private struct GmailImagePreview: View {
+    struct Item: Identifiable {
+        let id = UUID()
+        let name: String
+        let image: NSImage
+    }
+
+    let item: Item
+    let close: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.opacity(0.82)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: close)
+
+            Image(nsImage: item.image)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: item.image.size.width, maxHeight: item.image.size.height)
+                .shadow(radius: 18)
+                .padding(48)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(.white.opacity(0.16), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .help("Close")
+            .padding(14)
+        }
+        .ignoresSafeArea()
     }
 }
 
@@ -912,7 +997,7 @@ private struct GmailWebView: NSViewRepresentable {
 enum GmailHTML {
     static func page(for thread: GmailThread) -> String {
         // Every message starts open; click a header to fold one.
-        let posts = thread.messages.map { post($0, isOpen: true) }.joined(separator: "\n")
+        let posts = thread.messages.filter { !$0.isReaction }.map { post($0, isOpen: true) }.joined(separator: "\n")
         return """
         <!DOCTYPE html>
         <html><head><meta charset="utf-8">
@@ -954,10 +1039,15 @@ enum GmailHTML {
     static let attachmentScheme = "toolkit-attachment"
 
     /// A chip that downloads and opens the attachment when clicked.
+    /// A plain document outline (page with a folded corner), drawn in the text color.
+    private static let fileIcon = """
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 1.75h5l3.5 3.5v8.25a.75.75 0 0 1-.75.75h-7.5a.75.75 0 0 1-.75-.75V2.5A.75.75 0 0 1 4 1.75Z"/><path d="M9 1.75v3.5h3.5"/></svg>
+    """
+
     private static func attachmentChip(_ attachment: GmailAttachment, messageID: UInt64, index: Int) -> String {
         let name = GmailMIME.escape(attachment.name)
         let size = ByteCountFormatter.string(fromByteCount: Int64(attachment.approximateSize), countStyle: .file)
-        let inner = "<span class=\"icon\">📎</span><span class=\"name\">\(name)</span><span class=\"size\">\(size)</span>"
+        let inner = "<span class=\"icon\">\(fileIcon)</span><span class=\"name\">\(name)</span><span class=\"size\">\(size)</span>"
         guard !attachment.section.isEmpty else { return "<span class=\"att\">\(inner)</span>" }
         return """
         <a class="att" id="att-\(messageID)-\(index)" href="\(attachmentScheme)://open/\(messageID)/\(index)" title="Open \(name)">\(inner)</a>
@@ -985,6 +1075,7 @@ enum GmailHTML {
     .att { display: inline-flex; align-items: center; gap: 6px; max-width: 340px; font-size: 12px; padding: 4px 11px 4px 9px; border-radius: 99px; background: rgba(127,127,127,.12); color: inherit; text-decoration: none; transition: background .15s ease, opacity .2s ease, transform .15s ease; }
     a.att:hover { background: rgba(127,127,127,.22); }
     a.att:active { transform: scale(.97); }
+    .att .icon { flex: none; display: flex; opacity: .75; }
     .att .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .att .size { flex: none; color: rgba(127,127,127,1); font-size: 11px; }
     .att.loading { animation: att-pulse 1.1s ease-in-out infinite; pointer-events: none; }
