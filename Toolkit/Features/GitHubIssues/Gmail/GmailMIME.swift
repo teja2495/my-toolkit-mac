@@ -286,17 +286,25 @@ nonisolated enum GmailMIME {
         }
         // A note with pictures pasted into it still reads as text: the pictures move to the
         // attachments, in the order they appeared.
+        var listedCIDs = Set<String>()
         if let full = html, !images.isEmpty {
             let textOnly = withoutMissingImages(full, available: [])
             if isSimple(textOnly) {
                 let shown = images.keys
                     .compactMap { cid in full.range(of: "cid:\(cid)").map { (cid, $0.lowerBound) } }
                     .sorted { $0.1 < $1.1 }
-                    .compactMap { inlineImages[$0.0] }
-                attachments = shown + attachments
+                    .map(\.0)
+                attachments = shown.compactMap { inlineImages[$0] } + attachments
+                listedCIDs = Set(shown)
                 html = textOnly
             }
         }
+        // Pictures the shown text doesn't place (never referenced, or below a quote that was
+        // cut) would otherwise vanish: they're listed as attachments too.
+        let unplaced = images.keys.sorted().filter { cid in
+            !listedCIDs.contains(cid) && html?.contains("cid:\(cid)") != true
+        }
+        attachments += unplaced.compactMap { inlineImages[$0] }
 
         // A personal note is read as text on the page; only designed mail (images, table
         // layouts, coloured backgrounds) keeps its own look in a frame.

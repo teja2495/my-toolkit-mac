@@ -92,7 +92,7 @@ final class GmailModel: ObservableObject {
     // a restart they show at once and only new mail is downloaded.
 
     /// Bump when how bodies are built changes, so old copies are built again.
-    private static let diskVersion = 4
+    private static let diskVersion = 5
 
     private struct DiskCache: Codable {
         var version: Int

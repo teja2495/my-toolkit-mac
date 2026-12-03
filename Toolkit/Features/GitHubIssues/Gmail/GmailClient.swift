@@ -274,7 +274,26 @@ actor GmailClient {
                 try await session.run([.raw("UID STORE \(unread.joined(separator: ",")) +FLAGS.SILENT (\\Seen)")])
             }
             messages.sort { $0.date < $1.date }
+            Self.dropRepeatedAttachments(&messages)
             return GmailThread(id: id, messages: messages)
+        }
+    }
+
+    /// A reply carries copies of the pictures in the message it quotes. Each one stays only on
+    /// the message that first sent it.
+    private static func dropRepeatedAttachments(_ messages: inout [GmailMessage]) {
+        struct Key: Hashable { var name: String; var mimeType: String }
+        var seen: [Key: [Int]] = [:]
+        for index in messages.indices {
+            let own = messages[index].attachments
+            messages[index].attachments = own.filter { attachment in
+                let sizes = seen[Key(name: attachment.name, mimeType: attachment.mimeType)] ?? []
+                // Re-encoding can shift the size a little.
+                return !sizes.contains { abs($0 - attachment.approximateSize) <= max(2048, $0 / 50) }
+            }
+            for attachment in own {
+                seen[Key(name: attachment.name, mimeType: attachment.mimeType), default: []].append(attachment.approximateSize)
+            }
         }
     }
 
