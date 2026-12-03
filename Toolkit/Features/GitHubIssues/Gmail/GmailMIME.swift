@@ -617,7 +617,6 @@ nonisolated enum GmailMIME {
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
-    /// Makes bare http(s) links in escaped plain text clickable.
     /// `*text*` in bold, the way Gmail marks bold in plain text. The stars must hug the words,
     /// so bullets ("* item") and arithmetic ("2 * 3") stay as they are.
     private static func emphasized(_ escaped: String) -> String {
@@ -629,6 +628,7 @@ nonisolated enum GmailMIME {
         )
     }
 
+    /// Makes bare http(s) links in escaped plain text clickable.
     private static func linkified(_ escaped: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>"()]*[^\s<>"().,;:!?']"#) else { return escaped }
         let ns = escaped as NSString

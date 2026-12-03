@@ -487,11 +487,13 @@ final class GitHubIssuesModel: ObservableObject {
     }
 
     /// Creates an issue, adds it to the top of the list and selects it.
-    func createIssue(title: String, body: String, labels: [String]) async throws {
+    @discardableResult
+    func createIssue(title: String, body: String, labels: [String]) async throws -> GitHubIssue {
         let issue = try await client().createIssue(title: title, body: body, labels: labels)
         seenStore.markSeen(issue.key)
         issues.insert(issue, at: 0)
         selection = issue.id
+        return issue
     }
 
     func postComment(_ text: String, on issue: GitHubIssue) async throws {

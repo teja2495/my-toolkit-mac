@@ -5,6 +5,8 @@ import WebKit
 /// The Gmail side of the issues window: threads on the left, the open conversation on the right.
 struct GmailView: View {
     @ObservedObject var model: GmailModel
+    /// Drafts an issue from a thread and creates it on GitHub. Nil hides the button.
+    var convertToIssue: ((GmailThread) async throws -> Void)?
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     /// A picture opened from an attachment, shown over the whole window, sidebar included.
     @State private var preview: GmailImagePreview.Item?
@@ -39,10 +41,19 @@ struct GmailView: View {
         }
         // Keeps the title bar the same height as the GitHub side.
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Color.clear.frame(width: 1, height: 1)
+            // A toolbar button, since the title bar strip above the conversation takes clicks
+            // for dragging the window.
+            if model.isConfigured, let convertToIssue, case .loaded(let thread) = model.detail {
+                ToolbarItem(placement: .primaryAction) {
+                    GmailConvertToIssueButton(thread: thread, convert: convertToIssue)
+                        .id(thread.id)
+                }
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    Color.clear.frame(width: 1, height: 1)
+                }
+                .sharedBackgroundVisibility(.hidden)
             }
-            .sharedBackgroundVisibility(.hidden)
         }
         .onAppear { model.refreshIfStale() }
     }
@@ -624,6 +635,54 @@ private struct GmailThreadHeader: View {
         let me = model.address.lowercased()
         if let other = thread.messages.first(where: { $0.from.email.lowercased() != me }) { return other.from }
         return thread.messages.first?.to.first
+    }
+}
+
+/// Sends the thread to Codex for an issue title, description and kind, then creates the issue.
+/// While it works the button shows a spinner; a failure shows its reason in an alert.
+private struct GmailConvertToIssueButton: View {
+    let thread: GmailThread
+    let convert: (GmailThread) async throws -> Void
+    @State private var isWorking = false
+    @State private var error: String?
+
+    var body: some View {
+        Button {
+            run()
+        } label: {
+            HStack(spacing: 6) {
+                if isWorking {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.up.forward.square")
+                }
+                Text(isWorking ? "Converting…" : "Convert to Issue")
+            }
+            .padding(.horizontal, 4)
+        }
+        .disabled(isWorking)
+        .help("Draft a GitHub issue from this email with Codex and create it")
+        .alert(
+            "Couldn't convert to an issue",
+            isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private func run() {
+        isWorking = true
+        error = nil
+        Task {
+            do {
+                try await convert(thread)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            isWorking = false
+        }
     }
 }
 

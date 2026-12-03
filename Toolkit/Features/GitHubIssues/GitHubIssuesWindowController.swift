@@ -276,7 +276,30 @@ private struct IssuesWindowRoot: View {
             case .github:
                 GitHubIssuesView(model: github)
             case .gmail:
-                GmailView(model: gmail)
+                GmailView(model: gmail) { thread in
+                    // Codex drafts it, the reporter is told where it's tracked, the email is
+                    // archived, and the issue opens on the GitHub side.
+                    let draft = try await GmailIssueDrafter().draft(from: thread, myAddress: gmail.address)
+                    let issue = try await github.createIssue(
+                        title: GitHubIssueKind.title(draft.title, kind: draft.type),
+                        body: draft.description,
+                        labels: [draft.type]
+                    )
+                    do {
+                        try await gmail.reply(
+                            "Your request is now being tracked here - \(issue.htmlURL.absoluteString)",
+                            to: thread, all: false
+                        )
+                    } catch {
+                        // Stays on the email so the reason shows; converting again would make a second issue.
+                        throw GmailError.server(
+                            "Issue #\(issue.number) was created, but the email didn't send: \(error.localizedDescription)"
+                        )
+                    }
+                    // Handled: out of the inbox. A failure here isn't worth stopping for.
+                    try? await gmail.archive(thread.id)
+                    state.source = .github
+                }
             }
         }
         .environment(\.issuesTextScale, github.textScale)
