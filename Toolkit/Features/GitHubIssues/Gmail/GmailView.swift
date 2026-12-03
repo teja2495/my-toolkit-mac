@@ -55,6 +55,8 @@ struct GmailView: View {
                 .padding(.horizontal, 10)
             threadList
         }
+        // The header sits up in the title bar area; the window's buttons are in the rail beside it.
+        .ignoresSafeArea(.container, edges: .top)
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
     }
 
@@ -76,7 +78,7 @@ struct GmailView: View {
             Spacer()
         }
         .padding(.horizontal, 8)
-        .padding(.top, 2)
+        .padding(.top, 14)
         .padding(.bottom, 8)
     }
 
