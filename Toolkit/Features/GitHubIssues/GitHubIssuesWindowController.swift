@@ -163,7 +163,24 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         menu.addItem(ClosureMenuItem("Open GitHub", symbol: "safari") {
             NSWorkspace.shared.open(GitHubIssuesAPI.issuesPageURL)
         })
-        NSMenu.popUpContextMenu(menu, with: event, for: hit)
+
+        // Over a video in the issue: Download and Copy come first. Finding the video asks the
+        // page, so the menu opens once it answers (a moment).
+        var webView: NSView? = hit
+        while let current = webView, !(current is IssueVideoWebView) { webView = current.superview }
+        guard let issueView = webView as? IssueVideoWebView else {
+            NSMenu.popUpContextMenu(menu, with: event, for: hit)
+            return nil
+        }
+        issueView.videoSource(at: event) { source in
+            if let source {
+                for (index, item) in IssueVideoWebView.menuItems(for: source).enumerated() {
+                    menu.insertItem(item, at: index)
+                }
+                menu.insertItem(.separator(), at: 2)
+            }
+            NSMenu.popUpContextMenu(menu, with: event, for: hit)
+        }
         return nil
     }
     private var commandMonitor: Any?
@@ -1179,7 +1196,7 @@ private struct IssueWebView: NSViewRepresentable {
         // Inline predictions compute a suggestion on every key, which holds typed characters
         // back until you pause in the inline editor.
         configuration.allowsInlinePredictions = false
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        let webView = IssueVideoWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
         // Set explicitly so WebKit doesn't add its own room for the toolbar on top of the page padding.

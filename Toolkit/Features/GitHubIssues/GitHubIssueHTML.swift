@@ -300,8 +300,20 @@ enum GitHubIssueHTML {
             return "<a class=\"image-link\" href=\"\(href)\">\(match.output.1)</a>"
         }
         // After the links are made, which need the original sources.
-        return GitHubIssueImageCache.rewriteImageSources(in: linked)
+        return GitHubIssueImageCache.rewriteImageSources(in: showVideosOpen(linked))
     }
+
+    /// GitHub puts each uploaded video in a fold titled with its file name; show just the video.
+    private static func showVideosOpen(_ html: String) -> String {
+        videoFold.stringByReplacingMatches(
+            in: html, range: NSRange(html.startIndex..., in: html), withTemplate: "$1"
+        )
+    }
+
+    private static let videoFold = try! NSRegularExpression(
+        pattern: #"<details\b[^>]*>\s*<summary\b[^>]*>(?:(?!</summary>).)*</summary>\s*(<video\b.*?</video>)\s*</details>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
 
     private static let pencilIcon = """
     <svg viewBox="0 0 16 16" width="13" height="13"><path fill="currentColor" d="M11.013 1.427a1.75 1.75 0 0 1 2.474 0l1.086 1.086a1.75 1.75 0 0 1 0 2.474l-8.61 8.61c-.21.21-.47.364-.756.445l-3.251.93a.75.75 0 0 1-.927-.928l.929-3.25c.081-.286.235-.547.445-.758l8.61-8.61Zm.176 4.823L9.75 4.81l-6.286 6.287a.253.253 0 0 0-.064.108l-.558 1.953 1.953-.558a.253.253 0 0 0 .108-.064Zm1.238-3.763a.25.25 0 0 0-.354 0L10.811 3.75l1.439 1.44 1.263-1.263a.25.25 0 0 0 0-.354Z"/></svg>
