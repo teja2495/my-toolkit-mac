@@ -791,7 +791,8 @@ private struct ReleaseDetail: View {
                 for: release,
                 isLatest: release.id == model.latestReleaseID,
                 editor: editor,
-                update: model.apkUpdates[release.id]
+                update: model.apkUpdates[release.id],
+                assetCommits: model.apkCommits
             ),
             issueID: release.id,
             postCount: 0,

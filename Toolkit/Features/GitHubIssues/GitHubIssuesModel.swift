@@ -145,6 +145,15 @@ final class GitHubIssuesModel: ObservableObject {
         if let index = releases.firstIndex(where: { $0.id == release.id }) { releases[index] = updated }
     }
 
+    private static let apkCommitsKey = "githubIssues.apkCommits"
+
+    /// The commit each APK uploaded by "Update with latest code" was built from, keyed by asset ID.
+    /// A new upload gets a new asset ID, so an entry never describes a different file.
+    @Published private(set) var apkCommits: [GitHubRelease.Asset.ID: String] = {
+        let saved = UserDefaults.standard.dictionary(forKey: "githubIssues.apkCommits") as? [String: String] ?? [:]
+        return Dictionary(uniqueKeysWithValues: saved.compactMap { key, value in Int(key).map { ($0, value) } })
+    }()
+
     /// "Update with latest code" runs, keyed by release ID.
     @Published private(set) var apkUpdates: [GitHubRelease.ID: ReleaseAPKUpdater.Progress] = [:]
 
@@ -156,8 +165,21 @@ final class GitHubIssuesModel: ObservableObject {
             await ReleaseAPKUpdater.run(tag: release.tagName) { [weak self] progress in
                 self?.apkUpdates[release.id] = progress
             }
+            if let progress = apkUpdates[release.id], let commit = progress.commit, let assetID = progress.assetID {
+                apkCommits[assetID] = commit
+                UserDefaults.standard.set(
+                    Dictionary(uniqueKeysWithValues: apkCommits.map { (String($0.key), $0.value) }),
+                    forKey: Self.apkCommitsKey
+                )
+            }
             // The run also closes pending-release issues, so reload the issue list too.
-            if apkUpdates[release.id]?.error == nil { refreshCurrent() }
+            guard apkUpdates[release.id]?.error == nil else { return }
+            refreshCurrent()
+            // Show "✓ Updated" for a moment, then go back to the normal button.
+            try? await Task.sleep(for: .seconds(5))
+            if let progress = apkUpdates[release.id], !progress.isRunning, progress.error == nil {
+                apkUpdates[release.id] = nil
+            }
         }
     }
 

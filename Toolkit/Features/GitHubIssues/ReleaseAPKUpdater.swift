@@ -13,6 +13,9 @@ enum ReleaseAPKUpdater {
         var status: String
         var isRunning: Bool
         var error: String?
+        /// On success: the commit the APK was built from, and the uploaded asset's ID.
+        var commit: String?
+        var assetID: Int?
     }
 
     static let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -84,7 +87,13 @@ enum ReleaseAPKUpdater {
             let closed = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
             let issues = closed == 0 ? "no pending-release issues to close"
                 : "closed \(closed) pending-release issue\(closed == 1 ? "" : "s")"
-            report(.init(status: "APK replaced with a build of main @ \(commit); \(issues).", isRunning: false))
+            let assetID = parts.count > 2 ? Int(parts[2]).flatMap { $0 == 0 ? nil : $0 } : nil
+            report(.init(
+                status: "APK replaced with a build of main @ \(commit); \(issues).",
+                isRunning: false,
+                commit: commit,
+                assetID: assetID
+            ))
         } else {
             let detail = failure ?? (lastLines.isEmpty ? "The build failed." : lastLines.joined(separator: " "))
             report(.init(status: "", isRunning: false, error: "\(detail) Full log: ~/Library/Logs/Toolkit/release-apk-update.log"))
@@ -170,6 +179,8 @@ enum ReleaseAPKUpdater {
       CLOSED=$((CLOSED + 1))
     done
 
-    echo "DONE $COMMIT $CLOSED"
+    ASSET_ID="$(gh api "repos/$REPO/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$APK_NAME\") | .id" 2>/dev/null || true)"
+
+    echo "DONE $COMMIT $CLOSED ${ASSET_ID:-0}"
     """#
 }

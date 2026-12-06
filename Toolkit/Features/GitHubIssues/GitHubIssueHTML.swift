@@ -122,7 +122,8 @@ enum GitHubIssueHTML {
         for release: GitHubRelease,
         isLatest: Bool,
         editor: PostEditor? = nil,
-        update: ReleaseAPKUpdater.Progress? = nil
+        update: ReleaseAPKUpdater.Progress? = nil,
+        assetCommits: [GitHubRelease.Asset.ID: String] = [:]
     ) -> String {
         var badges = "<span class=\"chip tag\">\(tagIcon)\(escape(release.tagName))</span>"
         if release.draft { badges += "<span class=\"chip draft\">Draft</span>" }
@@ -136,7 +137,6 @@ enum GitHubIssueHTML {
                 updateControls = "<span class=\"update-button running\"><span class=\"spinner\"></span>\(escape(update.status))</span>"
             } else if let update, update.error == nil {
                 updateControls = "<a class=\"update-button done\" href=\"toolkit-action://update-release\" title=\"Update again\">✓ Updated</a>"
-                updateStatus = "<p class=\"update-status done\">\(escape(update.status))</p>"
             } else {
                 updateControls = "<a class=\"update-button\" href=\"toolkit-action://update-release\">Update with latest code</a>"
                 if let update {
@@ -160,7 +160,7 @@ enum GitHubIssueHTML {
             """
             <div class="asset">
               <span class="asset-icon">\(fileIcon)</span>
-              <span class="asset-name">\(escape(asset.name))</span>
+              <span class="asset-name">\(escape(asset.name))\(assetCommits[asset.id].map { "<span class=\"asset-commit\">Commit: \(escape($0))</span>" } ?? "")</span>
               <span class="muted">\(fileSize(asset.size))</span>
               <span class="muted">\(asset.downloadCount.formatted()) download\(asset.downloadCount == 1 ? "" : "s")</span>
               <span class="muted" title="\(escape(asset.updatedAt.formatted(date: .abbreviated, time: .shortened)))">updated \(relative(asset.updatedAt))</span>
@@ -476,6 +476,7 @@ enum GitHubIssueHTML {
     .asset .muted { font-size: 12px; white-space: nowrap; }
     .asset-icon { color: var(--muted); display: inline-flex; }
     .asset-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .asset-commit { display: block; font-size: 11px; font-weight: 400; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
     /* Issue page: a conversation thread rather than a stack of cards. Avatars sit in a gutter
        joined by a line; each post's text lines up under its author's name. */
     .thread { gap: 0; }
