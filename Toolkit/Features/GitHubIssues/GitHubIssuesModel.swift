@@ -151,12 +151,13 @@ final class GitHubIssuesModel: ObservableObject {
     /// Builds the latest main, signs it with the release key and replaces the release's APK.
     func updateReleaseAPK(_ release: GitHubRelease) {
         guard apkUpdates[release.id]?.isRunning != true else { return }
-        apkUpdates[release.id] = .init(status: "Starting…", isRunning: true)
+        apkUpdates[release.id] = .init(status: "Starting", isRunning: true)
         Task {
             await ReleaseAPKUpdater.run(tag: release.tagName) { [weak self] progress in
                 self?.apkUpdates[release.id] = progress
             }
-            if apkUpdates[release.id]?.error == nil { refreshReleases() }
+            // The run also closes pending-release issues, so reload the issue list too.
+            if apkUpdates[release.id]?.error == nil { refreshCurrent() }
         }
     }
 

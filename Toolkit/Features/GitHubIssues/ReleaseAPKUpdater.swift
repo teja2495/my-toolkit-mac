@@ -2,7 +2,8 @@ import Foundation
 
 /// "Update with latest code" on a release: builds Quick Search's latest `main`, signs the APK with
 /// the release key, and replaces the release's `app-standard-release.apk`. Same steps as the
-/// `github-release` skill's APK refresh, without touching notes, version, tags or issues.
+/// `github-release` skill's APK refresh, without touching notes, version or tags. At the end it
+/// closes the open `pending-release` issues, since the release now ships their fixes.
 ///
 /// The build runs in a temporary git worktree of origin/main, so your quick-search checkout
 /// (and any uncommitted work in it) is left alone. The full log goes to
@@ -78,7 +79,12 @@ enum ReleaseAPKUpdater {
         try? log?.close()
 
         if process.terminationStatus == 0, let done {
-            report(.init(status: "APK replaced with a build of main @ \(done)", isRunning: false))
+            let parts = done.split(separator: " ")
+            let commit = parts.first.map(String.init) ?? done
+            let closed = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+            let issues = closed == 0 ? "no pending-release issues to close"
+                : "closed \(closed) pending-release issue\(closed == 1 ? "" : "s")"
+            report(.init(status: "APK replaced with a build of main @ \(commit); \(issues).", isRunning: false))
         } else {
             let detail = failure ?? (lastLines.isEmpty ? "The build failed." : lastLines.joined(separator: " "))
             report(.init(status: "", isRunning: false, error: "\(detail) Full log: ~/Library/Logs/Toolkit/release-apk-update.log"))
@@ -121,7 +127,7 @@ enum ReleaseAPKUpdater {
     }
     trap cleanup EXIT
 
-    echo "STEP Fetching the latest main…"
+    echo "STEP Fetching main"
     git -C "$SRC" fetch --quiet origin main || fail "Couldn't fetch origin/main."
     git -C "$SRC" worktree add --quiet --detach "$WORK/src" origin/main || fail "Couldn't check out origin/main."
     COMMIT="$(git -C "$WORK/src" rev-parse --short HEAD)"
@@ -130,14 +136,14 @@ enum ReleaseAPKUpdater {
     [ "v$VERSION" = "$TAG" ] || fail "main is at version $VERSION, not ${TAG#v}, so its build doesn't belong in $TAG."
     cp "$SRC/local.properties" "$WORK/src/local.properties" 2>/dev/null || true
 
-    echo "STEP Building the release APK from main @ $COMMIT (takes a few minutes)…"
+    echo "STEP Building APK"
     cd "$WORK/src"
     ./gradlew --quiet --console=plain assembleStandardRelease || fail "The Gradle build failed."
     APK="$WORK/src/app/build/outputs/apk/standard/release/$APK_NAME"
     [ -f "$APK" ] || fail "The build didn't produce $APK_NAME."
 
     # Gradle's release build is signed with the debug key; re-sign with the release key.
-    echo "STEP Signing with the release key…"
+    echo "STEP Signing APK"
     "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias my-key-alias \
       --ks-pass env:QS_KS_PASS --key-pass env:QS_KEY_PASS \
       --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false "$APK" \
@@ -146,15 +152,24 @@ enum ReleaseAPKUpdater {
     DIGEST="$("$BT/apksigner" verify --print-certs "$APK" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
     [ "$DIGEST" = "$RELEASE_DIGEST" ] || fail "The APK isn't signed with the release key, so it wasn't uploaded."
 
-    echo "STEP Uploading to $TAG…"
+    echo "STEP Uploading APK"
     gh release upload "$TAG" "$APK" --repo "$REPO" --clobber || fail "Uploading to GitHub failed."
 
-    echo "STEP Checking the uploaded APK…"
+    echo "STEP Verifying upload"
     mkdir -p "$WORK/check"
     gh release download "$TAG" --repo "$REPO" -p "$APK_NAME" -D "$WORK/check" || fail "Couldn't download the uploaded APK to check it."
     UPLOADED="$("$BT/apksigner" verify --print-certs "$WORK/check/$APK_NAME" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
     [ "$UPLOADED" = "$RELEASE_DIGEST" ] || fail "The uploaded APK isn't release-signed. Check $TAG on GitHub."
 
-    echo "DONE $COMMIT"
+    echo "STEP Closing issues"
+    ISSUES="$(gh issue list --repo "$REPO" --label pending-release --state open --limit 200 --json number --jq '.[].number')" \
+      || fail "The APK was uploaded, but listing the pending-release issues failed."
+    CLOSED=0
+    for N in $ISSUES; do
+      gh issue close "$N" --repo "$REPO" --reason completed >/dev/null || fail "The APK was uploaded, but closing issue #$N failed."
+      CLOSED=$((CLOSED + 1))
+    done
+
+    echo "DONE $COMMIT $CLOSED"
     """#
 }

@@ -133,7 +133,10 @@ enum GitHubIssueHTML {
         var updateStatus = ""
         if isLatest {
             if let update, update.isRunning {
-                updateControls = "<span class=\"update-status running\">\(escape(update.status))</span>"
+                updateControls = "<span class=\"update-button running\"><span class=\"spinner\"></span>\(escape(update.status))</span>"
+            } else if let update, update.error == nil {
+                updateControls = "<a class=\"update-button done\" href=\"toolkit-action://update-release\" title=\"Update again\">✓ Updated</a>"
+                updateStatus = "<p class=\"update-status done\">\(escape(update.status))</p>"
             } else {
                 updateControls = "<a class=\"update-button\" href=\"toolkit-action://update-release\">Update with latest code</a>"
                 if let update {
@@ -458,11 +461,16 @@ enum GitHubIssueHTML {
     .asset:first-child { border-top: none; }
     .post.notes { position: relative; }
     .actions.corner { position: absolute; top: 8px; right: 8px; }
-    .update-button { font-size: 11px; font-weight: 500; padding: 3px 10px; border-radius: 7px; border: 1px solid rgba(10,132,255,0.3); background: rgba(10,132,255,0.1); color: #4da3ff; text-decoration: none; }
+    /* Fixed width so the button doesn't jump as its label changes to each step. */
+    .update-button { box-sizing: border-box; width: 150px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; overflow: hidden; font-size: 11px; font-weight: 500; padding: 3px 10px; border-radius: 7px; border: 1px solid rgba(10,132,255,0.3); background: rgba(10,132,255,0.1); color: #4da3ff; text-decoration: none; }
     .update-button:hover { text-decoration: none; background: rgba(10,132,255,0.18); }
+    .update-button.running { cursor: default; }
+    .update-button.done { border-color: rgba(63,185,80,0.4); background: rgba(63,185,80,0.15); color: #3fb950; }
+    .update-button.done:hover { background: rgba(63,185,80,0.22); }
+    .spinner { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid rgba(77,163,255,0.3); border-top-color: #4da3ff; animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
     .update-status { font-size: 11px; font-weight: 400; color: var(--muted); margin: 0 0 8px; }
     .section-title .update-status { margin: 0; }
-    .update-status.running::before { content: "⏳ "; }
     .update-status.done { color: rgba(63,185,80,0.85); }
     .update-status.failed { color: rgba(255,69,58,0.85); }
     .asset .muted { font-size: 12px; white-space: nowrap; }
