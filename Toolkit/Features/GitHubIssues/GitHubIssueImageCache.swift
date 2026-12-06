@@ -90,6 +90,14 @@ final class GitHubIssueImageCache: NSObject, WKURLSchemeHandler {
         }
     }
 
+    /// An image's bytes: cached ones if this image was shown already, otherwise downloaded.
+    func imageData(for source: URL) async throws -> Data {
+        if let data = cached((source.host ?? "") + source.path) { return data }
+        let (data, response) = try await URLSession.shared.data(from: source)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
         stopped.insert(ObjectIdentifier(task))
     }

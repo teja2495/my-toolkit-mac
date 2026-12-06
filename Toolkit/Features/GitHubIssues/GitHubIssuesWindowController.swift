@@ -164,20 +164,21 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
             NSWorkspace.shared.open(GitHubIssuesAPI.issuesPageURL)
         })
 
-        // Over a video in the issue: Download and Copy come first. Finding the video asks the
-        // page, so the menu opens once it answers (a moment).
+        // Over a video in the issue: Download and Copy come first; over an image, Copy Image.
+        // Finding it asks the page, so the menu opens once it answers (a moment).
         var webView: NSView? = hit
         while let current = webView, !(current is IssueVideoWebView) { webView = current.superview }
         guard let issueView = webView as? IssueVideoWebView else {
             NSMenu.popUpContextMenu(menu, with: event, for: hit)
             return nil
         }
-        issueView.videoSource(at: event) { source in
-            if let source {
-                for (index, item) in IssueVideoWebView.menuItems(for: source).enumerated() {
+        issueView.mediaSource(at: event) { media in
+            if let media {
+                let items = IssueVideoWebView.menuItems(for: media.kind, source: media.url)
+                for (index, item) in items.enumerated() {
                     menu.insertItem(item, at: index)
                 }
-                menu.insertItem(.separator(), at: 2)
+                menu.insertItem(.separator(), at: items.count)
             }
             NSMenu.popUpContextMenu(menu, with: event, for: hit)
         }
@@ -1980,13 +1981,6 @@ private struct CommentComposer: View {
 
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
-                    // Invisible copy of the text sizes the box, so it grows with what you type.
-                    Text(text.isEmpty ? " " : text + " ")
-                        .scaledFont(13)
-                        .padding(.horizontal, 5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .hidden()
-                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { textHeight = $0 }
                     TextEditor(text: $text)
                         .scaledFont(13)
                         .scrollContentBackground(.hidden)
@@ -2006,8 +2000,21 @@ private struct CommentComposer: View {
                             .allowsHitTesting(false)
                     }
                 }
-                // Three lines to start, growing with the text up to about eight.
-                .frame(height: min(max(textHeight, 50), 140), alignment: .topLeading)
+                // Three lines to start, growing with the text up to about fifteen, then it scrolls.
+                .frame(height: min(max(textHeight, 50), 250), alignment: .topLeading)
+                .frame(maxWidth: .infinity)
+                // Invisible copy of the text measures how tall the box should be. It sits in the
+                // background so its height can't push the editor out of the box.
+                .background(alignment: .topLeading) {
+                    Text(text.isEmpty ? " " : text + " ")
+                        .scaledFont(13)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .hidden()
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { textHeight = $0 }
+                }
+                .clipped()
                 .padding(.vertical, 6)
 
                 Button(action: post) {
