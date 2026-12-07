@@ -8,6 +8,8 @@ struct CaptureResultAction: Identifiable {
     let systemImage: String
     /// Shown in red (e.g. Delete).
     var isDestructive = false
+    /// Consecutive actions with this set share one row (e.g. Edit and Pin).
+    var isCompact = false
     let handler: () -> Void
 }
 
@@ -235,6 +237,19 @@ private struct CaptureResultView: View {
     let onDragChanged: () -> Void
     let onDragEnded: () -> Void
 
+    /// Groups consecutive compact actions into one row; every other action gets its own row.
+    private var actionRows: [[CaptureResultAction]] {
+        var rows: [[CaptureResultAction]] = []
+        for action in actions {
+            if action.isCompact, let last = rows.last?.last, last.isCompact {
+                rows[rows.count - 1].append(action)
+            } else {
+                rows.append([action])
+            }
+        }
+        return rows
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -262,13 +277,22 @@ private struct CaptureResultView: View {
             }
 
             VStack(spacing: 2) {
-                ForEach(actions) { action in
-                    CaptureResultButton(
-                        title: action.title,
-                        systemImage: action.systemImage,
-                        isDestructive: action.isDestructive,
-                        action: action.handler
-                    )
+                ForEach(Array(actionRows.enumerated()), id: \.offset) { _, row in
+                    HStack(spacing: 2) {
+                        ForEach(Array(row.enumerated()), id: \.element.id) { index, action in
+                            if index > 0 {
+                                Divider().frame(height: 26)
+                            }
+                            CaptureResultButton(
+                                title: action.title,
+                                systemImage: action.systemImage,
+                                isDestructive: action.isDestructive,
+                                // Shared rows use a tighter, centered layout.
+                                isStacked: row.count > 1,
+                                action: action.handler
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -316,6 +340,7 @@ private struct CaptureResultButton: View {
     let title: String
     let systemImage: String
     var isDestructive = false
+    var isStacked = false
     let action: () -> Void
 
     @State private var isHovered = false
@@ -324,16 +349,9 @@ private struct CaptureResultButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 12, weight: .medium))
-                    .frame(width: 18)
-                Text(title)
-                    .font(.system(size: 13))
-                Spacer(minLength: 0)
-            }
+            label
             .foregroundStyle(isHovered ? Color.white : (isDestructive ? Color.red : Color.primary))
-            .padding(.horizontal, 8)
+            .padding(.horizontal, isStacked ? 4 : 8)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
             .background(
@@ -343,5 +361,31 @@ private struct CaptureResultButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+
+    @ViewBuilder
+    private var label: some View {
+        if isStacked {
+            // Icon on the left; long titles like "Save to Desktop" wrap to a second line.
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12, weight: .medium))
+                Text(title)
+                    .font(.system(size: 12))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 30)
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13))
+                Spacer(minLength: 0)
+            }
+        }
     }
 }

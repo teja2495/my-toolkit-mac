@@ -21,6 +21,7 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
 
     private lazy var resultPanel = CaptureResultPanelController()
     private var screenshotEditors: [UUID: ScreenshotEditorController] = [:]
+    private var pinnedCaptures: [UUID: PinnedCaptureWindowController] = [:]
     private lazy var recordingToolbar = RecordingToolbarController()
     private let recorder = ScreenRecorder()
 
@@ -86,6 +87,9 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
         let editors = Array(screenshotEditors.values)
         editors.forEach { $0.close() }
         screenshotEditors.removeAll()
+        let pins = Array(pinnedCaptures.values)
+        pins.forEach { $0.close() }
+        pinnedCaptures.removeAll()
         switch recordingState {
         case .countingDown:
             countdown.cancel()
@@ -170,12 +174,15 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
         copyImageToClipboard(pngData: data)
 
         var actions = [
-            CaptureResultAction(title: "Edit", systemImage: "slider.horizontal.3") { [weak self] in
+            CaptureResultAction(title: "Edit", systemImage: "slider.horizontal.3", isCompact: true) { [weak self] in
                 self?.editScreenshot(at: url)
             },
-            CaptureResultAction(title: "Save to Desktop", systemImage: "menubar.dock.rectangle") { [weak self] in
+            CaptureResultAction(title: "Save", systemImage: "menubar.dock.rectangle", isCompact: true) { [weak self] in
                 self?.resultPanel.close()
                 self?.saveToDesktop(url)
+            },
+            CaptureResultAction(title: "Pin", systemImage: "pin", isCompact: true) { [weak self] in
+                self?.pin(.image(image))
             },
             CaptureResultAction(title: "Open in Preview", systemImage: "eye") { [weak self] in
                 self?.resultPanel.close()
@@ -195,6 +202,17 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
             placement: .bottomRight,
             actions: actions
         )
+    }
+
+    /// Pins the capture as a floating window above all apps. Several pins can be open at once.
+    private func pin(_ content: PinnedCaptureWindowController.Content) {
+        resultPanel.close()
+        let id = UUID()
+        let pinned = PinnedCaptureWindowController(content: content, onScreenAt: NSEvent.mouseLocation) { [weak self] in
+            self?.pinnedCaptures.removeValue(forKey: id)
+        }
+        pinnedCaptures[id] = pinned
+        pinned.show()
     }
 
     private func editScreenshot(at url: URL) {
@@ -402,7 +420,10 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
             caption: "Recording copied to clipboard",
             onScreenAt: NSEvent.mouseLocation,
             actions: [
-                CaptureResultAction(title: "Save to Desktop", systemImage: "menubar.dock.rectangle") { [weak self] in
+                CaptureResultAction(title: "Pin", systemImage: "pin") { [weak self] in
+                    self?.pin(.video(url, aspectSize: thumbnail?.size ?? CGSize(width: 16, height: 10)))
+                },
+                CaptureResultAction(title: "Save", systemImage: "menubar.dock.rectangle") { [weak self] in
                     self?.resultPanel.close()
                     self?.saveToDesktop(url)
                 },
