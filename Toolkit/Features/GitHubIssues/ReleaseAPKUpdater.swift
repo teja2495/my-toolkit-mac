@@ -13,6 +13,10 @@ enum ReleaseAPKUpdater {
         var status: String
         var isRunning: Bool
         var error: String?
+        /// Stop is offered until the upload starts; stopping later could leave the release without its APK.
+        var canStop = true
+        /// The run was stopped with Stop.
+        var stopped = false
         /// On success: the commit the APK was built from, and the uploaded asset's ID.
         var commit: String?
         var assetID: Int?
@@ -22,6 +26,7 @@ enum ReleaseAPKUpdater {
         .appendingPathComponent("Library/Logs/Toolkit/release-apk-update.log")
 
     /// Runs the script for `tag` (e.g. "v5.2"), reporting each step on the main actor.
+    /// Cancelling the calling task stops the run (see `stop(pid:)`).
     @MainActor
     static func run(tag: String, report: @escaping @MainActor (Progress) -> Void) async {
         try? FileManager.default.createDirectory(
@@ -62,26 +67,36 @@ enum ReleaseAPKUpdater {
             return
         }
 
-        for await chunk in lines {
-            pending += chunk
-            while let newline = pending.firstIndex(of: "\n") {
-                let line = String(pending[..<newline])
-                pending = String(pending[pending.index(after: newline)...])
-                if line.hasPrefix("STEP ") {
-                    report(.init(status: String(line.dropFirst(5)), isRunning: true))
-                } else if line.hasPrefix("ERROR ") {
-                    failure = String(line.dropFirst(6))
-                } else if line.hasPrefix("DONE ") {
-                    done = String(line.dropFirst(5))
-                } else if !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                    lastLines = Array((lastLines + [line]).suffix(4))
+        let pid = process.processIdentifier
+        var canStop = true
+        await withTaskCancellationHandler {
+            for await chunk in lines {
+                pending += chunk
+                while let newline = pending.firstIndex(of: "\n") {
+                    let line = String(pending[..<newline])
+                    pending = String(pending[pending.index(after: newline)...])
+                    if line.hasPrefix("STEP ") {
+                        let step = String(line.dropFirst(5))
+                        if step == "Uploading APK" { canStop = false }
+                        report(.init(status: step, isRunning: true, canStop: canStop && !Task.isCancelled))
+                    } else if line.hasPrefix("ERROR ") {
+                        failure = String(line.dropFirst(6))
+                    } else if line.hasPrefix("DONE ") {
+                        done = String(line.dropFirst(5))
+                    } else if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                        lastLines = Array((lastLines + [line]).suffix(4))
+                    }
                 }
             }
+        } onCancel: {
+            stop(pid: pid)
         }
         process.waitUntilExit()
         try? log?.close()
 
-        if process.terminationStatus == 0, let done {
+        if Task.isCancelled && done == nil {
+            report(.init(status: "Stopped. Nothing was uploaded.", isRunning: false, stopped: true))
+        } else if process.terminationStatus == 0, let done {
             let parts = done.split(separator: " ")
             let commit = parts.first.map(String.init) ?? done
             let closed = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
@@ -98,6 +113,18 @@ enum ReleaseAPKUpdater {
             let detail = failure ?? (lastLines.isEmpty ? "The build failed." : lastLines.joined(separator: " "))
             report(.init(status: "", isRunning: false, error: "\(detail) Full log: ~/Library/Logs/Toolkit/release-apk-update.log"))
         }
+    }
+
+    /// Stops the script: its running command (git, Gradle's client, apksigner) first, so the
+    /// script doesn't wait for it, then the script, whose EXIT trap removes the worktree.
+    /// Once the upload has started the stop is ignored (see `UPLOADING` in the script).
+    nonisolated private static func stop(pid: Int32) {
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-TERM", "-P", String(pid)]
+        try? pkill.run()
+        pkill.waitUntilExit()
+        kill(pid, SIGTERM)
     }
 
     /// `$1` is the release tag. Lines starting with STEP / ERROR / DONE drive the UI.
@@ -135,6 +162,9 @@ enum ReleaseAPKUpdater {
       rm -rf "$WORK"
     }
     trap cleanup EXIT
+    UPLOADING=0
+    # Stop: exit (running cleanup) unless the upload has started, which then runs to the end.
+    trap '[ "$UPLOADING" = 1 ] || exit 143' TERM
 
     echo "STEP Fetching main"
     git -C "$SRC" fetch --quiet origin main || fail "Couldn't fetch origin/main."
@@ -161,6 +191,7 @@ enum ReleaseAPKUpdater {
     DIGEST="$("$BT/apksigner" verify --print-certs "$APK" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
     [ "$DIGEST" = "$RELEASE_DIGEST" ] || fail "The APK isn't signed with the release key, so it wasn't uploaded."
 
+    UPLOADING=1
     echo "STEP Uploading APK"
     gh release upload "$TAG" "$APK" --repo "$REPO" --clobber || fail "Uploading to GitHub failed."
 

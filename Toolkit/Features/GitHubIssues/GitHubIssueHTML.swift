@@ -15,6 +15,8 @@ enum GitHubIssueHTML {
         case cancelEdit
         /// The release page's "Update with latest code" button.
         case updateRelease
+        /// Stop, next to the running update.
+        case stopUpdateRelease
         /// `index` is the image's position on the page, to find it again after a reload.
         case image(URL, index: Int)
 
@@ -43,6 +45,8 @@ enum GitHubIssueHTML {
                     self = .cancelEdit
                 case "update-release":
                     self = .updateRelease
+                case "stop-update-release":
+                    self = .stopUpdateRelease
                 case "delete-comment":
                     guard let id = Int(url.lastPathComponent) else { return nil }
                     self = .deleteComment(id: id)
@@ -135,12 +139,15 @@ enum GitHubIssueHTML {
         if isLatest {
             if let update, update.isRunning {
                 updateControls = "<span class=\"update-button running\"><span class=\"spinner\"></span>\(escape(update.status))</span>"
-            } else if let update, update.error == nil {
+                if update.canStop {
+                    updateControls = "<span class=\"update-controls\">\(updateControls)<a class=\"update-button stop\" href=\"toolkit-action://stop-update-release\">Stop</a></span>"
+                }
+            } else if let update, update.error == nil, !update.stopped {
                 updateControls = "<a class=\"update-button done\" href=\"toolkit-action://update-release\" title=\"Update again\">✓ Updated</a>"
             } else {
                 updateControls = "<a class=\"update-button\" href=\"toolkit-action://update-release\">Update with latest code</a>"
                 if let update {
-                    let kind = update.error == nil ? "done" : "failed"
+                    let kind = update.stopped ? "" : update.error == nil ? "done" : "failed"
                     updateStatus = "<p class=\"update-status \(kind)\">\(escape(update.error ?? update.status))</p>"
                 }
             }
@@ -465,6 +472,9 @@ enum GitHubIssueHTML {
     .update-button { box-sizing: border-box; width: 150px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; overflow: hidden; font-size: 11px; font-weight: 500; padding: 3px 10px; border-radius: 7px; border: 1px solid rgba(10,132,255,0.3); background: rgba(10,132,255,0.1); color: #4da3ff; text-decoration: none; }
     .update-button:hover { text-decoration: none; background: rgba(10,132,255,0.18); }
     .update-button.running { cursor: default; }
+    .update-controls { display: inline-flex; gap: 6px; }
+    .update-button.stop { width: auto; border-color: rgba(255,69,58,0.35); background: rgba(255,69,58,0.1); color: #ff6961; }
+    .update-button.stop:hover { background: rgba(255,69,58,0.18); }
     .update-button.done { border-color: rgba(63,185,80,0.4); background: rgba(63,185,80,0.15); color: #3fb950; }
     .update-button.done:hover { background: rgba(63,185,80,0.22); }
     .spinner { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid rgba(77,163,255,0.3); border-top-color: #4da3ff; animation: spin 0.8s linear infinite; }

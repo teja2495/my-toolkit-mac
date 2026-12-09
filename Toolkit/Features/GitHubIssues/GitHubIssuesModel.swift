@@ -156,12 +156,14 @@ final class GitHubIssuesModel: ObservableObject {
 
     /// "Update with latest code" runs, keyed by release ID.
     @Published private(set) var apkUpdates: [GitHubRelease.ID: ReleaseAPKUpdater.Progress] = [:]
+    private var apkUpdateTasks: [GitHubRelease.ID: Task<Void, Never>] = [:]
 
     /// Builds the latest main, signs it with the release key and replaces the release's APK.
     func updateReleaseAPK(_ release: GitHubRelease) {
         guard apkUpdates[release.id]?.isRunning != true else { return }
         apkUpdates[release.id] = .init(status: "Starting", isRunning: true)
-        Task {
+        apkUpdateTasks[release.id] = Task {
+            defer { apkUpdateTasks[release.id] = nil }
             await ReleaseAPKUpdater.run(tag: release.tagName) { [weak self] progress in
                 self?.apkUpdates[release.id] = progress
             }
@@ -181,6 +183,15 @@ final class GitHubIssuesModel: ObservableObject {
                 apkUpdates[release.id] = nil
             }
         }
+    }
+
+    /// Stop on a running update, offered only until the upload starts.
+    func stopReleaseAPK(_ release: GitHubRelease) {
+        guard var progress = apkUpdates[release.id], progress.isRunning, progress.canStop else { return }
+        progress.status = "Stopping"
+        progress.canStop = false
+        apkUpdates[release.id] = progress
+        apkUpdateTasks[release.id]?.cancel()
     }
 
     /// ⌘R and Reload: the issues and the latest release.

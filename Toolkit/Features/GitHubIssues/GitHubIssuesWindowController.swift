@@ -824,6 +824,8 @@ private struct ReleaseDetail: View {
             editor = nil
         case .updateRelease:
             confirmsUpdate = true
+        case .stopUpdateRelease:
+            model.stopReleaseAPK(release)
         case .editComment, .deleteComment:
             break
         }
@@ -1116,7 +1118,7 @@ private struct IssueFeed: View {
             editor = nil
         case .deleteComment(let id):
             commentToDelete = detail.comments.first { $0.id == id }
-        case .updateRelease:
+        case .updateRelease, .stopUpdateRelease:
             break
         }
     }
