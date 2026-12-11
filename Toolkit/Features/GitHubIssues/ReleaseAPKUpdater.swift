@@ -2,8 +2,9 @@ import Foundation
 
 /// "Update with latest code" on a release: builds Quick Search's latest `main`, signs the APK with
 /// the release key, and replaces the release's `app-standard-release.apk`. Same steps as the
-/// `github-release` skill's APK refresh, without touching notes, version or tags. At the end it
-/// closes the open `pending-release` issues, since the release now ships their fixes.
+/// `github-release` skill's update of an existing release, without touching version or tags. If
+/// main's `RELEASE_NOTES.md` differs from the release body, the body is replaced with it. At the
+/// end it closes the open `pending-release` issues, since the release now ships their fixes.
 ///
 /// The build runs in a temporary git worktree of origin/main, so your quick-search checkout
 /// (and any uncommitted work in it) is left alone. The full log goes to
@@ -20,6 +21,8 @@ enum ReleaseAPKUpdater {
         /// On success: the commit the APK was built from, and the uploaded asset's ID.
         var commit: String?
         var assetID: Int?
+        /// On success: the release body was replaced with main's RELEASE_NOTES.md.
+        var notesUpdated = false
     }
 
     static let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -103,11 +106,14 @@ enum ReleaseAPKUpdater {
             let issues = closed == 0 ? "no pending-release issues to close"
                 : "closed \(closed) pending-release issue\(closed == 1 ? "" : "s")"
             let assetID = parts.count > 2 ? Int(parts[2]).flatMap { $0 == 0 ? nil : $0 } : nil
+            let notesUpdated = parts.count > 3 && parts[3] == "1"
+            let notes = notesUpdated ? "release notes updated from main" : "release notes unchanged"
             report(.init(
-                status: "APK replaced with a build of main @ \(commit); \(issues).",
+                status: "APK replaced with a build of main @ \(commit); \(notes); \(issues).",
                 isRunning: false,
                 commit: commit,
-                assetID: assetID
+                assetID: assetID,
+                notesUpdated: notesUpdated
             ))
         } else {
             let detail = failure ?? (lastLines.isEmpty ? "The build failed." : lastLines.joined(separator: " "))
@@ -201,6 +207,21 @@ enum ReleaseAPKUpdater {
     UPLOADED="$("$BT/apksigner" verify --print-certs "$WORK/check/$APK_NAME" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
     [ "$UPLOADED" = "$RELEASE_DIGEST" ] || fail "The uploaded APK isn't release-signed. Check $TAG on GitHub."
 
+    # The APK ships main's RELEASE_NOTES.md, so the release body should match it.
+    echo "STEP Checking release notes"
+    NOTES="$WORK/src/app/src/main/assets/RELEASE_NOTES.md"
+    NOTES_UPDATED=0
+    if [ -s "$NOTES" ]; then
+      BODY="$(gh release view "$TAG" --repo "$REPO" --json body --jq '.body')" \
+        || fail "The APK was uploaded, but reading the release notes on GitHub failed."
+      if [ "$(tr -d '[:space:]' < "$NOTES")" != "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+        echo "STEP Updating release notes"
+        gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES" >/dev/null \
+          || fail "The APK was uploaded, but updating the release notes failed."
+        NOTES_UPDATED=1
+      fi
+    fi
+
     echo "STEP Closing issues"
     ISSUES="$(gh issue list --repo "$REPO" --label pending-release --state open --limit 200 --json number --jq '.[].number')" \
       || fail "The APK was uploaded, but listing the pending-release issues failed."
@@ -212,6 +233,6 @@ enum ReleaseAPKUpdater {
 
     ASSET_ID="$(gh api "repos/$REPO/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$APK_NAME\") | .id" 2>/dev/null || true)"
 
-    echo "DONE $COMMIT $CLOSED ${ASSET_ID:-0}"
+    echo "DONE $COMMIT $CLOSED ${ASSET_ID:-0} $NOTES_UPDATED"
     """#
 }

@@ -808,7 +808,7 @@ private struct ReleaseDetail: View {
         ) {
             Button("Build and Replace") { model.updateReleaseAPK(release) }
         } message: {
-            Text("Builds the latest Quick Search main, signs it with the release key, and replaces app-standard-release.apk on GitHub. Release notes, version and tag stay as they are.")
+            Text("Builds the latest Quick Search main, signs it with the release key, and replaces app-standard-release.apk on GitHub. If main's RELEASE_NOTES.md differs from the release notes, they're updated too. Version and tag stay as they are.")
         }
     }
 
