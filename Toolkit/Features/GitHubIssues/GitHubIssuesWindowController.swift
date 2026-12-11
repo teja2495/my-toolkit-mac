@@ -228,6 +228,8 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
     func present(filter: GitHubIssuesFilter) {
         let filterChanged = model.filter != filter
         model.filter = filter
+        // Each time the window opens, start on the latest release rather than an issue.
+        if window?.isVisible != true { model.showLatestRelease() }
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)

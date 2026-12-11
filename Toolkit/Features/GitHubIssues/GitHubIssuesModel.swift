@@ -136,6 +136,10 @@ final class GitHubIssuesModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.releasesError = error.localizedDescription
+                // No release to show by default: fall back to the first issue.
+                if self.isShowingRelease, self.latestRelease == nil, self.selection == nil {
+                    self.selection = self.issues.first(where: { !self.newKeys.contains($0.key) })?.id
+                }
             }
         }
     }
@@ -305,7 +309,7 @@ final class GitHubIssuesModel: ObservableObject {
         newKeys = cache.newKeys
         releases = cache.releases
         lastRefreshed = cache.savedAt
-        selection = issues.first(where: { !newKeys.contains($0.key) })?.id
+        isShowingRelease = true
     }
 
     private func saveCache() {
@@ -364,7 +368,7 @@ final class GitHubIssuesModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 if unread != self.unreadKeys { self.unreadKeys = unread }
                 self.saveCache()
-                if self.selection == nil {
+                if self.selection == nil, !self.isShowingRelease || (self.latestRelease == nil && self.releasesError != nil) {
                     // Leave new issues unopened so they stay in the New section.
                     self.selection = found.first(where: { !self.newKeys.contains($0.key) })?.id
                 } else if let selected = self.selectedIssue, self.unreadKeys.contains(selected.key) {
