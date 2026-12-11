@@ -11,14 +11,16 @@ import SwiftUI
 @main
 struct ToolkitApp: App {
     static let mainWindowIdentifier = NSUserInterfaceItemIdentifier("ToolkitMainWindow")
+    static let mainWindowSceneID = "main"
 
     @NSApplicationDelegateAdaptor(ToolkitAppDelegate.self) private var appDelegate
     @StateObject private var bootstrapper = AppBootstrapper()
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: Self.mainWindowSceneID) {
             ContentView(bootstrapper: bootstrapper)
                 .frame(minWidth: 780, minHeight: 540)
+                .background(MainWindowOpenerCapture(appDelegate: appDelegate))
                 .onAppear {
                     appDelegate.onOpenFiles = { urls in
                         bootstrapper.handleSharedFiles(urls)
@@ -34,7 +36,24 @@ struct ToolkitApp: App {
     }
 }
 
+/// Hands SwiftUI's `openWindow` to the app delegate, so a Dock click can recreate the
+/// main window after it was closed (the action stays valid once the window is gone).
+private struct MainWindowOpenerCapture: View {
+    let appDelegate: ToolkitAppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Color.clear.onAppear {
+            let openWindow = openWindow
+            appDelegate.openMainWindow = { openWindow(id: ToolkitApp.mainWindowSceneID) }
+        }
+    }
+}
+
 struct ToolkitMainWindowObserver: NSViewRepresentable {
+    /// The live main window, if one is open (including minimized).
+    @MainActor static weak var mainWindow: NSWindow?
+
     let onFocus: () -> Void
 
     func makeNSView(context: Context) -> WindowMarker {
@@ -56,6 +75,7 @@ struct ToolkitMainWindowObserver: NSViewRepresentable {
             notifications.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
             guard let window else { return }
             window.identifier = ToolkitApp.mainWindowIdentifier
+            ToolkitMainWindowObserver.mainWindow = window
             notifications.addObserver(
                 self, selector: #selector(windowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: window
             )

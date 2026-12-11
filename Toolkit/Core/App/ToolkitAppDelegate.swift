@@ -25,6 +25,8 @@ final class ToolkitAppDelegate: NSObject, NSApplicationDelegate {
             pendingOpenRoutes.removeAll()
         }
     }
+    /// Opens a new main window; set once the first main window appears.
+    var openMainWindow: (() -> Void)?
     private var pendingOpenFileURLs: [URL] = []
     private var pendingOpenRoutes: [String] = []
     private var pendingShareURLPaths: [URL] = []
@@ -45,6 +47,38 @@ final class ToolkitAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.hasFinishedLaunching = true
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleReopenEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kCoreEventClass),
+            andEventID: AEEventID(kAEReopenApplication)
+        )
+    }
+
+    /// A Dock icon click always shows the main window, even when another window
+    /// (such as Quick Search Issues) is the only one visible. SwiftUI's own app delegate
+    /// doesn't reliably forward `applicationShouldHandleReopen`, so the reopen Apple event
+    /// is handled directly (installed after launch so it replaces AppKit's handler).
+    @objc
+    private func handleReopenEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        showMainWindow()
+    }
+
+    private func showMainWindow() {
+        // Unhide first: a hidden app's windows report isVisible == false.
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        // A closed SwiftUI window can linger in NSApp.windows; only reuse one that is still on screen or in the Dock.
+        let candidates = [ToolkitMainWindowObserver.mainWindow].compactMap { $0 }
+            + NSApp.windows.filter { $0.identifier == ToolkitApp.mainWindowIdentifier }
+        if let window = candidates.first(where: { $0.isVisible || $0.isMiniaturized }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else if let openMainWindow {
+            openMainWindow()
+        } else {
+            NSApp.sendAction(Selector(("newWindowForTab:")), to: nil, from: nil)
+        }
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
