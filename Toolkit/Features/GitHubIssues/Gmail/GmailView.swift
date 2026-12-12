@@ -498,7 +498,12 @@ private struct GmailThreadFeed: View {
                 .ignoresSafeArea(edges: .top)
         }
         .overlay(alignment: .bottom) {
-            GmailReplyComposer(model: model, thread: thread)
+            // The box can grow until it nearly reaches the header; 120 covers its padding and toggle row.
+            GmailReplyComposer(
+                model: model,
+                thread: thread,
+                maxTextHeight: max(160, webFrame.maxY - headerBottom - 120)
+            )
                 .id(thread.id)
                 .transition(.opacity)
                 .background(Color(nsColor: .windowBackgroundColor))
@@ -740,6 +745,8 @@ private struct GmailLabelRow: View {
 private struct GmailReplyComposer: View {
     @ObservedObject var model: GmailModel
     let thread: GmailThread
+    /// Room for the text in the window. The box fits its text up to this, then scrolls.
+    let maxTextHeight: CGFloat
 
     @State private var text = ""
     @State private var replyAll = false
@@ -768,18 +775,23 @@ private struct GmailReplyComposer: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
-                    Text(text.isEmpty ? " " : text + " ")
-                        .scaledFont(13)
-                        .padding(.horizontal, 5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .hidden()
-                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { textHeight = $0 }
                     TextEditor(text: $text)
                         .scaledFont(13)
                         .scrollContentBackground(.hidden)
                         .scrollIndicators(.never)
                         .focused($isFocused)
                         .disabled(isSending)
+                        // Measured behind the editor: as a sibling, text taller than the cap would
+                        // stretch the editor past the box instead of letting it scroll.
+                        .background(alignment: .topLeading) {
+                            Text(text.isEmpty ? " " : text + " ")
+                                .scaledFont(13)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .hidden()
+                                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { textHeight = $0 }
+                        }
                     if text.isEmpty {
                         Text(replyAll ? "Reply all…" : "Reply to \(recipientName)…")
                             .scaledFont(13)
@@ -788,7 +800,8 @@ private struct GmailReplyComposer: View {
                             .allowsHitTesting(false)
                     }
                 }
-                .frame(height: min(max(textHeight, 50), 160), alignment: .topLeading)
+                .frame(height: min(max(textHeight, 50), maxTextHeight), alignment: .topLeading)
+                .clipped()
                 .padding(.vertical, 6)
 
                 Button(action: send) {
