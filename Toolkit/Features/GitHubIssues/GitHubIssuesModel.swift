@@ -37,6 +37,20 @@ enum GitHubIssueKind {
         if let new = lowered.first(where: { added.contains($0) && isKind($0) }) { return new }
         return prefixes.first { lowered.contains($0.label) }?.label
     }
+
+    /// Kinds whose prefix is added to a loaded issue that lacks one.
+    private static let autoPrefixed: Set<String> = ["feature", "enhancement", "bug"]
+
+    /// The title an issue labelled feature, enhancement or bug should get, or nil if it's fine as is.
+    /// A prefix of one of those kinds, or of any kind the issue is labelled with, is left alone.
+    static func missingPrefixTitle(_ title: String, labels: [String]) -> String? {
+        let lowered = labels.map { $0.lowercased() }
+        guard let kind = kind(of: lowered.filter(autoPrefixed.contains)) else { return nil }
+        let start = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let current = prefixes.first(where: { start.hasPrefix($0.prefix.lowercased()) })?.label,
+           autoPrefixed.contains(current) || lowered.contains(current) { return nil }
+        return self.title(title, kind: kind)
+    }
 }
 
 @MainActor
@@ -364,6 +378,7 @@ final class GitHubIssuesModel: ObservableObject {
     private var api: GitHubIssuesAPI?
     private var viewerLogin: String?
     private var refreshTask: Task<Void, Never>?
+    private var titlePrefixTask: Task<Void, Never>?
     private var closedTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
 
@@ -446,6 +461,7 @@ final class GitHubIssuesModel: ObservableObject {
                 self.fetchedAt = Date()
                 self.lastRefreshed = Date()
                 self.isLoading = false
+                self.addMissingTitlePrefixes()
                 self.seenStore.prune(keeping: Set(found.map(\.key)))
                 let baseline = self.seenStore.baseline
                 let newKeys = Set(found.filter {
@@ -542,7 +558,8 @@ final class GitHubIssuesModel: ObservableObject {
                 async let body = api.issueBody(for: issue)
                 async let comments = api.comments(for: issue)
                 let loaded = Detail(
-                    issue: issue,
+                    // The title or labels may have changed while this loaded.
+                    issue: self.currentCopy(of: issue),
                     body: try await body,
                     comments: try await comments,
                     previouslySeen: previouslySeen,
@@ -663,6 +680,31 @@ final class GitHubIssuesModel: ObservableObject {
             reverted.title = oldTitle
             replace(reverted)
             throw error
+        }
+    }
+
+    /// Puts "[Feature]", "[Enhancement]" or "[Bug]" on loaded issues that have the label but not the
+    /// prefix, and saves the titles to GitHub. Runs apart from the refresh, so a reload doesn't cut a
+    /// save short. Stops at the first failure; the next load tries again.
+    private func addMissingTitlePrefixes() {
+        guard titlePrefixTask == nil else { return }
+        titlePrefixTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.titlePrefixTask = nil }
+            var changed = false
+            for loaded in self.issues {
+                // Re-read each time: the title or labels may have been edited meanwhile.
+                let issue = self.currentCopy(of: loaded)
+                guard let title = GitHubIssueKind.missingPrefixTitle(issue.title, labels: issue.labels.map(\.name))
+                else { continue }
+                do {
+                    try await self.updateTitle(title, on: issue)
+                    changed = true
+                } catch {
+                    break
+                }
+            }
+            if changed { self.saveCache() }
         }
     }
 
