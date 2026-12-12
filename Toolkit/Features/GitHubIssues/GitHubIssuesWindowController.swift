@@ -818,7 +818,7 @@ private struct ReleaseDetail: View {
         ) {
             Button("Build and Replace") { model.updateReleaseAPK(release) }
         } message: {
-            Text("Builds the latest Quick Search main, signs it with the release key, and replaces app-standard-release.apk on GitHub. If main's RELEASE_NOTES.md differs from the release notes, they're updated too. Version and tag stay as they are.")
+            Text("Builds the latest Quick Search main, signs it with the release key, and replaces the release's APK on GitHub with quick-search-\(release.tagName).apk. If main's RELEASE_NOTES.md differs from the release notes, they're updated too. Version and tag stay as they are.")
         }
         .sheet(item: $aabRequest) { request in
             GenerateAABSheet(request: request) { model.generateAAB($0) }

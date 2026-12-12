@@ -1,7 +1,7 @@
 import Foundation
 
 /// "Upload new APK" on a release: builds Quick Search's latest `main`, signs the APK with
-/// the release key, and replaces the release's `app-standard-release.apk`. Same steps as the
+/// the release key, and replaces the release's APK, named like `quick-search-v5.4.apk`. Same steps as the
 /// `github-release` skill's update of an existing release, without touching version or tags. If
 /// main's `RELEASE_NOTES.md` differs from the release body, the body is replaced with it. At the
 /// end it closes the open `pending-release` issues, since the release now ships their fixes.
@@ -173,7 +173,8 @@ enum ReleaseAPKUpdater {
     TAG="$1"
     REPO="teja2495/quick-search"
     SRC="$HOME/Projects/quick-search"
-    APK_NAME="app-standard-release.apk"
+    BUILT_NAME="app-standard-release.apk"
+    APK_NAME="quick-search-$TAG.apk"
     RELEASE_DIGEST="2149d96b24b9f51467893c9bbc859d6c1833607e0a326e431af8e023ae075b8a"
     export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
     if [ -z "${JAVA_HOME:-}" ]; then
@@ -218,8 +219,10 @@ enum ReleaseAPKUpdater {
     echo "STEP Building APK"
     cd "$WORK/src"
     ./gradlew --quiet --console=plain assembleStandardRelease || fail "The Gradle build failed."
-    APK="$WORK/src/app/build/outputs/apk/standard/release/$APK_NAME"
-    [ -f "$APK" ] || fail "The build didn't produce $APK_NAME."
+    BUILT="$WORK/src/app/build/outputs/apk/standard/release/$BUILT_NAME"
+    [ -f "$BUILT" ] || fail "The build didn't produce $BUILT_NAME."
+    APK="$WORK/$APK_NAME"
+    mv "$BUILT" "$APK" || fail "Couldn't rename the APK to $APK_NAME."
 
     # Gradle's release build is signed with the debug key; re-sign with the release key.
     echo "STEP Signing APK"
@@ -240,6 +243,14 @@ enum ReleaseAPKUpdater {
     gh release download "$TAG" --repo "$REPO" -p "$APK_NAME" -D "$WORK/check" || fail "Couldn't download the uploaded APK to check it."
     UPLOADED="$("$BT/apksigner" verify --print-certs "$WORK/check/$APK_NAME" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
     [ "$UPLOADED" = "$RELEASE_DIGEST" ] || fail "The uploaded APK isn't release-signed. Check $TAG on GitHub."
+
+    # --clobber only replaces a same-named file, so remove an APK uploaded under Gradle's name.
+    ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')" \
+      || fail "The APK was uploaded, but listing the release's files failed."
+    if printf '%s\n' "$ASSETS" | grep -qxF "$BUILT_NAME"; then
+      gh release delete-asset "$TAG" "$BUILT_NAME" --repo "$REPO" --yes \
+        || fail "The APK was uploaded, but removing the old $BUILT_NAME failed."
+    fi
 
     # The APK ships main's RELEASE_NOTES.md, so the release body should match it.
     echo "STEP Checking release notes"
