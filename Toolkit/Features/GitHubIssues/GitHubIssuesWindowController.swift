@@ -1114,6 +1114,9 @@ private struct IssueFeed: View {
     @State private var editor: GitHubIssueHTML.PostEditor?
     @State private var commentToDelete: GitHubComment?
     @State private var actionError: String?
+    @State private var closeError: String?
+    /// Goes up each time the comment box should take the keyboard.
+    @State private var replyRequest = 0
     /// The page is rebuilt only when what it shows changes, not on every layout pass
     /// (resizing the window re-renders this view each frame).
     @State private var pageMemo = PageMemo()
@@ -1179,7 +1182,12 @@ private struct IssueFeed: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { paneWidth = $0 }
         .overlay(alignment: .top) {
-            IssueHeader(model: model, detail: detail)
+            IssueHeader(
+                model: model,
+                detail: detail,
+                onExistingFeature: { replyRequest += 1 },
+                onCloseError: { closeError = $0 }
+            )
                 .id(detail.issue.id)
                 .frame(maxWidth: 860, alignment: .leading)
                 .frame(maxWidth: .infinity)
@@ -1193,7 +1201,10 @@ private struct IssueFeed: View {
         }
         .overlay(alignment: .bottom) {
             VStack(spacing: 0) {
-                CommentComposer(model: model, issue: detail.issue, participants: detail.participants)
+                CommentComposer(
+                    model: model, issue: detail.issue, participants: detail.participants,
+                    focusRequest: replyRequest
+                )
                     .id(detail.issue.id)
             }
             .background(Color(nsColor: .windowBackgroundColor))
@@ -1234,6 +1245,14 @@ private struct IssueFeed: View {
             Button("OK") { actionError = nil }
         } message: {
             Text(actionError ?? "")
+        }
+        .alert(
+            "Label saved, but the issue couldn't be closed",
+            isPresented: Binding(get: { closeError != nil }, set: { if !$0 { closeError = nil } })
+        ) {
+            Button("OK") { closeError = nil }
+        } message: {
+            Text(closeError ?? "")
         }
     }
 
@@ -1660,6 +1679,8 @@ private struct IssueStateActions: View {
 private struct IssueHeader: View {
     @ObservedObject var model: GitHubIssuesModel
     let detail: GitHubIssuesModel.Detail
+    let onExistingFeature: () -> Void
+    let onCloseError: (String) -> Void
     @State private var isEditingTitle = false
     @State private var titleDraft = ""
     @State private var isSavingTitle = false
@@ -1686,7 +1707,10 @@ private struct IssueHeader: View {
             }
 
             if detail.isOpen {
-                LabelToggleRow(model: model, issue: issue)
+                LabelToggleRow(
+                    model: model, issue: issue,
+                    onExistingFeature: onExistingFeature, onCloseError: onCloseError
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1778,9 +1802,15 @@ private struct IssueHeader: View {
 
 /// Every repository label, in two fixed groups (each wraps when the pane is narrow). Tap a label
 /// to add it to the issue or remove it; changes save together shortly after the last tap.
+/// Adding `existing-feature` saves right away, closes the issue as not planned and starts a reply.
 private struct LabelToggleRow: View {
     @ObservedObject var model: GitHubIssuesModel
     let issue: GitHubIssue
+    let onExistingFeature: () -> Void
+    /// This row goes away when the issue closes, so a failure is shown by the parent.
+    let onCloseError: (String) -> Void
+
+    private static let existingFeature = "existing-feature"
 
     /// Labels picked but not saved yet; nil when nothing is pending.
     @State private var draft: Set<String>?
@@ -1836,6 +1866,11 @@ private struct LabelToggleRow: View {
         draftIssue = issue
         error = nil
         saveTask?.cancel()
+        if !isOn, label.name.lowercased() == Self.existingFeature {
+            saveNow(closing: true)
+            onExistingFeature()
+            return
+        }
         saveTask = Task {
             try? await Task.sleep(for: Self.saveDelay)
             guard !Task.isCancelled else { return }
@@ -1843,7 +1878,8 @@ private struct LabelToggleRow: View {
         }
     }
 
-    private func saveNow() {
+    /// `closing` also closes the issue as not planned, once the labels are saved.
+    private func saveNow(closing: Bool = false) {
         saveTask?.cancel()
         saveTask = nil
         guard let names = draft, let target = draftIssue else { return }
@@ -1855,6 +1891,13 @@ private struct LabelToggleRow: View {
         Task {
             do {
                 try await model.setLabels(ordered, on: target)
+                if closing {
+                    do {
+                        try await model.setState(open: false, reason: "not_planned", on: target)
+                    } catch {
+                        onCloseError(error.localizedDescription)
+                    }
+                }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -1871,7 +1914,7 @@ private struct LabelChipGrid: View {
 
     /// Kinds of issue first; status labels second. Labels not listed go at the end of the second group.
     private static let firstGroup = ["feature", "enhancement", "bug", "question", "other"]
-    private static let secondGroup = ["pending-release", "agent-ready", "evidence required / invalid", "low-priority"]
+    private static let secondGroup = ["pending-release", "agent-ready", "evidence required / invalid", "existing-feature", "low-priority"]
 
     private var groups: [[GitHubLabel]] {
         func ordered(_ names: [String]) -> [GitHubLabel] {
@@ -2097,6 +2140,8 @@ private struct CommentComposer: View {
     @ObservedObject var model: GitHubIssuesModel
     let issue: GitHubIssue
     let participants: [GitHubUser]
+    /// A change puts the cursor in the box.
+    let focusRequest: Int
 
     @State private var text = ""
     @State private var isPosting = false
@@ -2228,6 +2273,7 @@ private struct CommentComposer: View {
         .padding(.horizontal, 32)
         .padding(.top, 12)
         .padding(.bottom, 14)
+        .onChange(of: focusRequest) { isFocused = true }
     }
 
     private func insert(_ user: GitHubUser) {
