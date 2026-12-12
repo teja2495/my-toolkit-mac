@@ -20,6 +20,11 @@ enum GitHubIssueHTML {
         /// The release page's "Generate AAB" button, and Stop next to the running build.
         case generateAAB
         case stopGenerateAAB
+        /// The release page's "Publish to F-Droid" button, and Stop next to the running job.
+        case publishFDroid
+        case stopPublishFDroid
+        /// × on a finished job's message.
+        case dismissStatus(ReleaseAPKUpdater.Job)
         /// `index` is the image's position on the page, to find it again after a reload.
         case image(URL, index: Int)
 
@@ -54,6 +59,13 @@ enum GitHubIssueHTML {
                     self = .generateAAB
                 case "stop-generate-aab":
                     self = .stopGenerateAAB
+                case "publish-fdroid":
+                    self = .publishFDroid
+                case "stop-publish-fdroid":
+                    self = .stopPublishFDroid
+                case "dismiss-status":
+                    guard let job = ReleaseAPKUpdater.Job(rawValue: url.lastPathComponent) else { return nil }
+                    self = .dismissStatus(job)
                 case "delete-comment":
                     guard let id = Int(url.lastPathComponent) else { return nil }
                     self = .deleteComment(id: id)
@@ -135,6 +147,8 @@ enum GitHubIssueHTML {
         editor: PostEditor? = nil,
         update: ReleaseAPKUpdater.Progress? = nil,
         aab: ReleaseAPKUpdater.Progress? = nil,
+        fdroid: ReleaseAPKUpdater.Progress? = nil,
+        fdroidCandidate: ReleaseFDroidPublisher.Candidate? = nil,
         assetCommits: [GitHubRelease.Asset.ID: String] = [:]
     ) -> String {
         var badges = "<span class=\"chip tag\">\(tagIcon)\(escape(release.tagName))</span>"
@@ -145,20 +159,24 @@ enum GitHubIssueHTML {
         var updateControls = ""
         var updateStatus = ""
         if isLatest {
-            // Only one runs at a time, so the other's button is hidden meanwhile.
+            // Only one runs at a time, so the other buttons are hidden meanwhile.
             if let update, update.isRunning {
                 updateControls = runningControls(update, stop: "stop-update-release")
             } else if let aab, aab.isRunning {
                 updateControls = runningControls(aab, stop: "stop-generate-aab")
+            } else if let fdroid, fdroid.isRunning {
+                updateControls = runningControls(fdroid, stop: "stop-publish-fdroid")
             } else {
-                if let update, update.error == nil, !update.stopped {
-                    updateControls = "<a class=\"update-button done\" href=\"toolkit-action://update-release\" title=\"Upload again\">✓ Uploaded</a>"
+                updateControls = "<a class=\"update-button\" href=\"toolkit-action://update-release\">Upload new APK</a>"
+                    + "<a class=\"update-button\" href=\"toolkit-action://generate-aab\">Generate AAB</a>"
+                if let fdroidCandidate, fdroidCandidate.isSent {
+                    updateControls += "<span class=\"update-button disabled\" title=\"\(escape(fdroidCandidate.version)) was already sent to F-Droid\">Publish to F-Droid</span>"
                 } else {
-                    updateControls = "<a class=\"update-button\" href=\"toolkit-action://update-release\">Upload new APK</a>"
-                    if let update { updateStatus += statusLine(update) }
+                    updateControls += "<a class=\"update-button\" href=\"toolkit-action://publish-fdroid\">Publish to F-Droid</a>"
                 }
-                updateControls += "<a class=\"update-button\" href=\"toolkit-action://generate-aab\">Generate AAB</a>"
-                if let aab { updateStatus += statusLine(aab) }
+                if let update { updateStatus += statusCard(update, job: .apk) }
+                if let aab { updateStatus += statusCard(aab, job: .aab) }
+                if let fdroid { updateStatus += statusCard(fdroid, job: .fdroid) }
             }
             updateControls = "<span class=\"update-controls\">\(updateControls)</span>"
         }
@@ -227,10 +245,21 @@ enum GitHubIssueHTML {
             + (progress.canStop ? "<a class=\"update-button stop\" href=\"toolkit-action://\(stop)\">Stop</a>" : "")
     }
 
-    /// How a finished job went.
-    private static func statusLine(_ progress: ReleaseAPKUpdater.Progress) -> String {
-        let kind = progress.stopped ? "" : progress.error == nil ? "done" : "failed"
-        return "<p class=\"update-status \(kind)\">\(escape(progress.error ?? progress.status))</p>"
+    /// How a finished job went, until it's dismissed or another job starts.
+    private static func statusCard(_ progress: ReleaseAPKUpdater.Progress, job: ReleaseAPKUpdater.Job) -> String {
+        let titles = switch job {
+        case .apk: (done: "APK uploaded", failed: "APK upload failed", stopped: "APK upload stopped")
+        case .aab: (done: "AAB ready", failed: "AAB build failed", stopped: "AAB build stopped")
+        case .fdroid: (done: "Sent to F-Droid", failed: "F-Droid publish failed", stopped: "F-Droid publish stopped")
+        }
+        let (kind, title) = progress.stopped ? ("stopped", titles.stopped)
+            : progress.error == nil ? ("done", titles.done) : ("failed", titles.failed)
+        return """
+        <div class="status-card \(kind)">
+          <div class="status-text"><strong>\(title)</strong><span>\(escape(progress.error ?? progress.status))</span></div>
+          <a class="status-dismiss" href="toolkit-action://dismiss-status/\(job.rawValue)" title="Dismiss">×</a>
+        </div>
+        """
     }
 
     /// "12.3 MB": one decimal place, in the 1024-based units GitHub shows.
@@ -494,17 +523,21 @@ enum GitHubIssueHTML {
     .update-button { box-sizing: border-box; width: 150px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; overflow: hidden; font-size: 11px; font-weight: 500; padding: 3px 10px; border-radius: 7px; border: 1px solid rgba(10,132,255,0.3); background: rgba(10,132,255,0.1); color: #4da3ff; text-decoration: none; }
     .update-button:hover { text-decoration: none; background: rgba(10,132,255,0.18); }
     .update-button.running { cursor: default; }
-    .update-controls { display: inline-flex; gap: 6px; }
+    .update-button.disabled, .update-button.disabled:hover { cursor: default; border-color: rgba(128,128,128,0.25); background: rgba(128,128,128,0.1); color: var(--muted); }
+    .update-controls { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
     .update-button.stop { width: auto; border-color: rgba(255,69,58,0.35); background: rgba(255,69,58,0.1); color: #ff6961; }
     .update-button.stop:hover { background: rgba(255,69,58,0.18); }
-    .update-button.done { border-color: rgba(63,185,80,0.4); background: rgba(63,185,80,0.15); color: #3fb950; }
-    .update-button.done:hover { background: rgba(63,185,80,0.22); }
     .spinner { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid rgba(77,163,255,0.3); border-top-color: #4da3ff; animation: spin 0.8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
-    .update-status { font-size: 11px; font-weight: 400; color: var(--muted); margin: 0 0 8px; }
-    .section-title .update-status { margin: 0; }
-    .update-status.done { color: rgba(63,185,80,0.85); }
-    .update-status.failed { color: rgba(255,69,58,0.85); }
+    .status-card { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); font-size: 12px; line-height: 1.45; }
+    .status-card.done { border-color: rgba(63,185,80,0.35); background: rgba(63,185,80,0.09); }
+    .status-card.failed { border-color: rgba(255,69,58,0.35); background: rgba(255,69,58,0.09); }
+    .status-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .status-text strong { display: block; font-weight: 600; }
+    .status-card.done strong { color: #3fb950; }
+    .status-card.failed strong { color: #ff6961; }
+    .status-dismiss { flex: none; width: 20px; height: 20px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; line-height: 1; color: var(--muted); text-decoration: none; }
+    .status-dismiss:hover { text-decoration: none; background: rgba(128,128,128,0.18); color: var(--fg); }
     .asset .muted { font-size: 12px; white-space: nowrap; }
     .asset-icon { color: var(--muted); display: inline-flex; }
     .asset-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

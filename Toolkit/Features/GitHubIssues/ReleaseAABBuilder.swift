@@ -47,7 +47,7 @@ enum ReleaseAABBuilder {
         case .done(let message):
             report(.init(status: message, isRunning: false))
         case .stopped:
-            report(.init(status: "Stopped. No AAB was created and nothing was pushed.", isRunning: false, stopped: true))
+            report(.init(status: "No AAB was created and nothing was pushed.", isRunning: false, stopped: true))
         case .failed(let message):
             report(.init(status: "", isRunning: false, error: message))
         }

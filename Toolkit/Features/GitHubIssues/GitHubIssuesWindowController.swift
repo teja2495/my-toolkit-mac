@@ -492,11 +492,12 @@ private struct GitHubIssuesView: View {
         .padding(.bottom, 8)
     }
 
-    /// "v5.2 · 2 days ago · 422 downloads", or the APK upload's or AAB build's progress while it runs.
+    /// "v5.2 · 2 days ago · 422 downloads", or the running release job's progress.
     private var releaseSubtitle: String? {
         guard let release = model.latestRelease else { return nil }
         if let update = model.apkUpdates[release.id], update.isRunning { return update.status }
         if let aab = model.aabBuild, aab.isRunning { return aab.status }
+        if let fdroid = model.fdroidPublish, fdroid.isRunning { return fdroid.status }
         let downloads = release.assets.map(\.downloadCount).reduce(0, +)
         var parts = [release.tagName, GitHubIssueHTML.relative(release.date)]
         if downloads > 0 { parts.append(downloads == 1 ? "1 download" : "\(downloads.formatted()) downloads") }
@@ -781,14 +782,15 @@ private struct GitHubIssuesView: View {
 
 /// The latest release, pinned above the issue list. Click it to see the notes and files.
 /// A release's notes and files, rendered like issue posts. The notes can be edited in place, and
-/// the latest release has "Upload new APK" (see `ReleaseAPKUpdater`) and "Generate AAB" (see
-/// `ReleaseAABBuilder`).
+/// the latest release has "Upload new APK" (see `ReleaseAPKUpdater`), "Generate AAB" (see
+/// `ReleaseAABBuilder`) and "Publish to F-Droid" (see `ReleaseFDroidPublisher`).
 private struct ReleaseDetail: View {
     @ObservedObject var model: GitHubIssuesModel
     let release: GitHubRelease
     @State private var editor: GitHubIssueHTML.PostEditor?
     @State private var confirmsUpdate = false
     @State private var aabRequest: GenerateAABSheet.Request?
+    @State private var fdroidRequest: ReleaseFDroidPublisher.Candidate?
 
     var body: some View {
         IssueWebView(
@@ -798,6 +800,8 @@ private struct ReleaseDetail: View {
                 editor: editor,
                 update: model.apkUpdates[release.id],
                 aab: model.aabBuild,
+                fdroid: model.fdroidPublish,
+                fdroidCandidate: model.fdroidCandidate,
                 assetCommits: model.apkCommits
             ),
             issueID: release.id,
@@ -819,6 +823,10 @@ private struct ReleaseDetail: View {
         .sheet(item: $aabRequest) { request in
             GenerateAABSheet(request: request) { model.generateAAB($0) }
         }
+        .sheet(item: $fdroidRequest) { candidate in
+            PublishFDroidSheet(candidate: candidate) { model.publishToFDroid(candidate) }
+        }
+        .task(id: release.id) { await model.loadFDroidCandidate() }
     }
 
     private func handle(_ link: GitHubIssueHTML.Link) {
@@ -839,6 +847,12 @@ private struct ReleaseDetail: View {
             Task { aabRequest = .init(branch: await ReleaseAABBuilder.currentBranch()) }
         case .stopGenerateAAB:
             model.stopAAB()
+        case .publishFDroid:
+            Task { fdroidRequest = await model.prepareFDroidPublish() }
+        case .stopPublishFDroid:
+            model.stopFDroidPublish()
+        case .dismissStatus(let job):
+            model.dismissReleaseStatus(job)
         case .editComment, .deleteComment:
             break
         }
@@ -926,6 +940,75 @@ private struct GenerateAABSheet: View {
             }
         }
         .toggleStyle(.checkbox)
+    }
+}
+
+/// Shows exactly what "Publish to F-Droid" is about to send.
+private struct PublishFDroidSheet: View {
+    let candidate: ReleaseFDroidPublisher.Candidate
+    let publish: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    /// F-Droid cuts off longer changelogs.
+    private static let changelogLimit = 500
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Publish to F-Droid")
+                .font(.headline)
+
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
+                row("Version", candidate.version)
+                row("Version code", candidate.versionCode)
+                row("Tag", candidate.tag)
+                row("Commit", "main @ \(candidate.commit.prefix(9))")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Release notes")
+                    .foregroundStyle(.secondary)
+                ScrollView {
+                    Text(candidate.notes.isEmpty ? "RELEASE_NOTES.md is empty." : candidate.notes)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(height: 170)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+                if candidate.notes.count > Self.changelogLimit {
+                    Text("\(candidate.notes.count) characters. F-Droid cuts changelogs off at \(Self.changelogLimit).")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Text("Test-builds the F-Droid version, then pushes the changelog and the tag to GitHub. A published tag can't be reused for another build.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Publish") {
+                    dismiss()
+                    publish()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(candidate.notes.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary)
+            Text(value).textSelection(.enabled)
+        }
     }
 }
 
@@ -1198,7 +1281,8 @@ private struct IssueFeed: View {
             editor = nil
         case .deleteComment(let id):
             commentToDelete = detail.comments.first { $0.id == id }
-        case .updateRelease, .stopUpdateRelease, .generateAAB, .stopGenerateAAB:
+        case .updateRelease, .stopUpdateRelease, .generateAAB, .stopGenerateAAB,
+             .publishFDroid, .stopPublishFDroid, .dismissStatus:
             break
         }
     }

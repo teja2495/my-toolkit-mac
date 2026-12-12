@@ -10,6 +10,11 @@ import Foundation
 /// (and any uncommitted work in it) is left alone. The full log goes to
 /// ~/Library/Logs/Toolkit/release-apk-update.log.
 enum ReleaseAPKUpdater {
+    /// The release page's jobs, to tell their messages apart.
+    enum Job: String {
+        case apk, aab, fdroid
+    }
+
     struct Progress: Equatable {
         var status: String
         var isRunning: Bool
@@ -48,7 +53,7 @@ enum ReleaseAPKUpdater {
         )
         switch outcome {
         case .stopped:
-            report(.init(status: "Stopped. Nothing was uploaded.", isRunning: false, stopped: true))
+            report(.init(status: "Nothing was uploaded.", isRunning: false, stopped: true))
         case .done(let done):
             let parts = done.split(separator: " ")
             let commit = parts.first.map(String.init) ?? done

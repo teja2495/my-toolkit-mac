@@ -166,15 +166,22 @@ final class GitHubIssuesModel: ObservableObject {
     @Published private(set) var aabBuild: ReleaseAPKUpdater.Progress?
     private var aabBuildTask: Task<Void, Never>?
 
-    /// The APK upload and the AAB build never run at the same time.
+    /// The "Publish to F-Droid" run, or how the last one went.
+    @Published private(set) var fdroidPublish: ReleaseAPKUpdater.Progress?
+    private var fdroidPublishTask: Task<Void, Never>?
+    /// What main would send to F-Droid; nil until it's been read.
+    @Published private(set) var fdroidCandidate: ReleaseFDroidPublisher.Candidate?
+
+    /// The APK upload, the AAB build and the F-Droid publish never run at the same time.
     private var isBuildingRelease: Bool {
-        aabBuild?.isRunning == true || apkUpdates.values.contains(where: \.isRunning)
+        aabBuild?.isRunning == true || fdroidPublish?.isRunning == true || apkUpdates.values.contains(where: \.isRunning)
     }
 
     /// Builds a signed app bundle for Google Play and puts it on the Desktop.
     func generateAAB(_ options: ReleaseAABBuilder.Options) {
         guard !isBuildingRelease else { return }
         apkUpdates = [:]
+        fdroidPublish = nil
         aabBuild = .init(status: "Starting", isRunning: true)
         aabBuildTask = Task {
             await ReleaseAABBuilder.run(options) { [weak self] progress in
@@ -193,10 +200,53 @@ final class GitHubIssuesModel: ObservableObject {
         aabBuildTask?.cancel()
     }
 
+    /// Checks whether main's version was already sent to F-Droid.
+    func loadFDroidCandidate() async {
+        if let candidate = await ReleaseFDroidPublisher.loadCandidate() { fdroidCandidate = candidate }
+    }
+
+    /// Re-reads main before asking to publish it; nil if there's nothing to publish.
+    func prepareFDroidPublish() async -> ReleaseFDroidPublisher.Candidate? {
+        guard !isBuildingRelease else { return nil }
+        fdroidPublish = .init(status: "Checking main", isRunning: true, canStop: false)
+        guard let candidate = await ReleaseFDroidPublisher.loadCandidate() else {
+            fdroidPublish = .init(status: "", isRunning: false, error: "Couldn't read Quick Search's main from GitHub.")
+            return nil
+        }
+        fdroidPublish = nil
+        fdroidCandidate = candidate
+        return candidate.isSent ? nil : candidate
+    }
+
+    /// Pushes the changelog and the `-fdroid` tag for `candidate`, after a test build.
+    func publishToFDroid(_ candidate: ReleaseFDroidPublisher.Candidate) {
+        guard !isBuildingRelease else { return }
+        apkUpdates = [:]
+        aabBuild = nil
+        fdroidPublish = .init(status: "Starting", isRunning: true)
+        fdroidPublishTask = Task {
+            await ReleaseFDroidPublisher.run(candidate) { [weak self] progress in
+                self?.fdroidPublish = progress
+            }
+            fdroidPublishTask = nil
+            await loadFDroidCandidate()
+        }
+    }
+
+    /// Stop on a running F-Droid publish, offered only until the tag is pushed.
+    func stopFDroidPublish() {
+        guard var progress = fdroidPublish, progress.isRunning, progress.canStop else { return }
+        progress.status = "Stopping"
+        progress.canStop = false
+        fdroidPublish = progress
+        fdroidPublishTask?.cancel()
+    }
+
     /// Builds the latest main, signs it with the release key and replaces the release's APK.
     func updateReleaseAPK(_ release: GitHubRelease) {
         guard !isBuildingRelease else { return }
         aabBuild = nil
+        fdroidPublish = nil
         apkUpdates[release.id] = .init(status: "Starting", isRunning: true)
         apkUpdateTasks[release.id] = Task {
             defer { apkUpdateTasks[release.id] = nil }
@@ -213,11 +263,16 @@ final class GitHubIssuesModel: ObservableObject {
             // The run also closes pending-release issues, so reload the issue list too.
             guard apkUpdates[release.id]?.error == nil else { return }
             refreshCurrent()
-            // Show "✓ Uploaded" for a moment, then go back to the normal button.
-            try? await Task.sleep(for: .seconds(5))
-            if let progress = apkUpdates[release.id], !progress.isRunning, progress.error == nil {
-                apkUpdates[release.id] = nil
-            }
+        }
+    }
+
+    /// × on a finished job's message.
+    func dismissReleaseStatus(_ job: ReleaseAPKUpdater.Job) {
+        guard !isBuildingRelease else { return }
+        switch job {
+        case .apk: apkUpdates = [:]
+        case .aab: aabBuild = nil
+        case .fdroid: fdroidPublish = nil
         }
     }
 
@@ -234,6 +289,7 @@ final class GitHubIssuesModel: ObservableObject {
     func refreshCurrent() {
         refresh()
         refreshReleases()
+        if isShowingRelease { Task { await loadFDroidCandidate() } }
     }
 
     /// Showing the new-issue form in the detail pane.
