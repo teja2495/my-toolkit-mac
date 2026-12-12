@@ -1,6 +1,6 @@
 import Foundation
 
-/// "Update with latest code" on a release: builds Quick Search's latest `main`, signs the APK with
+/// "Upload new APK" on a release: builds Quick Search's latest `main`, signs the APK with
 /// the release key, and replaces the release's `app-standard-release.apk`. Same steps as the
 /// `github-release` skill's update of an existing release, without touching version or tags. If
 /// main's `RELEASE_NOTES.md` differs from the release body, the body is replaced with it. At the
@@ -28,10 +28,58 @@ enum ReleaseAPKUpdater {
     static let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/Toolkit/release-apk-update.log")
 
+    enum ScriptOutcome {
+        /// The text after the script's DONE.
+        case done(String)
+        case stopped
+        case failed(String)
+    }
+
     /// Runs the script for `tag` (e.g. "v5.2"), reporting each step on the main actor.
     /// Cancelling the calling task stops the run (see `stop(pid:)`).
     @MainActor
     static func run(tag: String, report: @escaping @MainActor (Progress) -> Void) async {
+        let outcome = await runScript(
+            script,
+            arguments: ["release-apk-update", tag],
+            logURL: logURL,
+            finalStep: "Uploading APK",
+            report: report
+        )
+        switch outcome {
+        case .stopped:
+            report(.init(status: "Stopped. Nothing was uploaded.", isRunning: false, stopped: true))
+        case .done(let done):
+            let parts = done.split(separator: " ")
+            let commit = parts.first.map(String.init) ?? done
+            let closed = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+            let issues = closed == 0 ? "no pending-release issues to close"
+                : "closed \(closed) pending-release issue\(closed == 1 ? "" : "s")"
+            let assetID = parts.count > 2 ? Int(parts[2]).flatMap { $0 == 0 ? nil : $0 } : nil
+            let notesUpdated = parts.count > 3 && parts[3] == "1"
+            let notes = notesUpdated ? "release notes updated from main" : "release notes unchanged"
+            report(.init(
+                status: "APK replaced with a build of main @ \(commit); \(notes); \(issues).",
+                isRunning: false,
+                commit: commit,
+                assetID: assetID,
+                notesUpdated: notesUpdated
+            ))
+        case .failed(let message):
+            report(.init(status: "", isRunning: false, error: message))
+        }
+    }
+
+    /// Runs a bash script whose STEP / ERROR / DONE lines drive the UI; everything goes to `logURL`.
+    /// `arguments` start with the script's name. Stop isn't offered from `finalStep` on.
+    @MainActor
+    static func runScript(
+        _ script: String,
+        arguments: [String],
+        logURL: URL,
+        finalStep: String,
+        report: @escaping @MainActor (Progress) -> Void
+    ) async -> ScriptOutcome {
         try? FileManager.default.createDirectory(
             at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
@@ -40,7 +88,7 @@ enum ReleaseAPKUpdater {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", script, "release-apk-update", tag]
+        process.arguments = ["-c", script] + arguments
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output
@@ -66,8 +114,7 @@ enum ReleaseAPKUpdater {
         do {
             try process.run()
         } catch {
-            report(.init(status: "", isRunning: false, error: "Couldn't start the build: \(error.localizedDescription)"))
-            return
+            return .failed("Couldn't start the build: \(error.localizedDescription)")
         }
 
         let pid = process.processIdentifier
@@ -80,7 +127,7 @@ enum ReleaseAPKUpdater {
                     pending = String(pending[pending.index(after: newline)...])
                     if line.hasPrefix("STEP ") {
                         let step = String(line.dropFirst(5))
-                        if step == "Uploading APK" { canStop = false }
+                        if step == finalStep { canStop = false }
                         report(.init(status: step, isRunning: true, canStop: canStop && !Task.isCancelled))
                     } else if line.hasPrefix("ERROR ") {
                         failure = String(line.dropFirst(6))
@@ -97,28 +144,10 @@ enum ReleaseAPKUpdater {
         process.waitUntilExit()
         try? log?.close()
 
-        if Task.isCancelled && done == nil {
-            report(.init(status: "Stopped. Nothing was uploaded.", isRunning: false, stopped: true))
-        } else if process.terminationStatus == 0, let done {
-            let parts = done.split(separator: " ")
-            let commit = parts.first.map(String.init) ?? done
-            let closed = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
-            let issues = closed == 0 ? "no pending-release issues to close"
-                : "closed \(closed) pending-release issue\(closed == 1 ? "" : "s")"
-            let assetID = parts.count > 2 ? Int(parts[2]).flatMap { $0 == 0 ? nil : $0 } : nil
-            let notesUpdated = parts.count > 3 && parts[3] == "1"
-            let notes = notesUpdated ? "release notes updated from main" : "release notes unchanged"
-            report(.init(
-                status: "APK replaced with a build of main @ \(commit); \(notes); \(issues).",
-                isRunning: false,
-                commit: commit,
-                assetID: assetID,
-                notesUpdated: notesUpdated
-            ))
-        } else {
-            let detail = failure ?? (lastLines.isEmpty ? "The build failed." : lastLines.joined(separator: " "))
-            report(.init(status: "", isRunning: false, error: "\(detail) Full log: ~/Library/Logs/Toolkit/release-apk-update.log"))
-        }
+        if Task.isCancelled && done == nil { return .stopped }
+        if process.terminationStatus == 0, let done { return .done(done) }
+        let detail = failure ?? (lastLines.isEmpty ? "The build failed." : lastLines.joined(separator: " "))
+        return .failed("\(detail) Full log: ~/Library/Logs/Toolkit/\(logURL.lastPathComponent)")
     }
 
     /// Stops the script: its running command (git, Gradle's client, apksigner) first, so the

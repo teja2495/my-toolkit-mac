@@ -492,10 +492,11 @@ private struct GitHubIssuesView: View {
         .padding(.bottom, 8)
     }
 
-    /// "v5.2 · 2 days ago · 422 downloads", or the APK update's progress while it runs.
+    /// "v5.2 · 2 days ago · 422 downloads", or the APK upload's or AAB build's progress while it runs.
     private var releaseSubtitle: String? {
         guard let release = model.latestRelease else { return nil }
         if let update = model.apkUpdates[release.id], update.isRunning { return update.status }
+        if let aab = model.aabBuild, aab.isRunning { return aab.status }
         let downloads = release.assets.map(\.downloadCount).reduce(0, +)
         var parts = [release.tagName, GitHubIssueHTML.relative(release.date)]
         if downloads > 0 { parts.append(downloads == 1 ? "1 download" : "\(downloads.formatted()) downloads") }
@@ -780,12 +781,14 @@ private struct GitHubIssuesView: View {
 
 /// The latest release, pinned above the issue list. Click it to see the notes and files.
 /// A release's notes and files, rendered like issue posts. The notes can be edited in place, and
-/// the latest release has "Update with latest code" (see `ReleaseAPKUpdater`).
+/// the latest release has "Upload new APK" (see `ReleaseAPKUpdater`) and "Generate AAB" (see
+/// `ReleaseAABBuilder`).
 private struct ReleaseDetail: View {
     @ObservedObject var model: GitHubIssuesModel
     let release: GitHubRelease
     @State private var editor: GitHubIssueHTML.PostEditor?
     @State private var confirmsUpdate = false
+    @State private var aabRequest: GenerateAABSheet.Request?
 
     var body: some View {
         IssueWebView(
@@ -794,6 +797,7 @@ private struct ReleaseDetail: View {
                 isLatest: release.id == model.latestReleaseID,
                 editor: editor,
                 update: model.apkUpdates[release.id],
+                aab: model.aabBuild,
                 assetCommits: model.apkCommits
             ),
             issueID: release.id,
@@ -812,6 +816,9 @@ private struct ReleaseDetail: View {
         } message: {
             Text("Builds the latest Quick Search main, signs it with the release key, and replaces app-standard-release.apk on GitHub. If main's RELEASE_NOTES.md differs from the release notes, they're updated too. Version and tag stay as they are.")
         }
+        .sheet(item: $aabRequest) { request in
+            GenerateAABSheet(request: request) { model.generateAAB($0) }
+        }
     }
 
     private func handle(_ link: GitHubIssueHTML.Link) {
@@ -828,6 +835,10 @@ private struct ReleaseDetail: View {
             confirmsUpdate = true
         case .stopUpdateRelease:
             model.stopReleaseAPK(release)
+        case .generateAAB:
+            Task { aabRequest = .init(branch: await ReleaseAABBuilder.currentBranch()) }
+        case .stopGenerateAAB:
+            model.stopAAB()
         case .editComment, .deleteComment:
             break
         }
@@ -848,6 +859,73 @@ private struct ReleaseDetail: View {
                 editor?.error = error.localizedDescription
             }
         }
+    }
+}
+
+/// Asks what to build before "Generate AAB" starts.
+private struct GenerateAABSheet: View {
+    struct Request: Identifiable {
+        let id = UUID()
+        /// The branch checked out in quick-search; nil if it couldn't be read.
+        let branch: String?
+
+        var isOnFeatureBranch: Bool { branch != nil && branch != "main" }
+    }
+
+    let request: Request
+    let build: (ReleaseAABBuilder.Options) -> Void
+    @State private var options = ReleaseAABBuilder.Options()
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Generate AAB")
+                .font(.headline)
+
+            if request.isOnFeatureBranch {
+                option(
+                    "Checkout to main",
+                    detail: "Quick Search is on \(request.branch == "HEAD" ? "a detached commit" : request.branch ?? ""). Uncheck to build that instead.",
+                    isOn: $options.checkoutMain
+                )
+            }
+            option(
+                "Update version code",
+                detail: "Increases it by 1, then commits and pushes the change to main.",
+                isOn: $options.bumpVersionCode
+            )
+
+            Text("The signed AAB goes to the Desktop and the release notes to the clipboard. Uncommitted changes aren't included.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Build AAB") {
+                    dismiss()
+                    build(options)
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func option(_ title: String, detail: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .toggleStyle(.checkbox)
     }
 }
 
@@ -1120,7 +1198,7 @@ private struct IssueFeed: View {
             editor = nil
         case .deleteComment(let id):
             commentToDelete = detail.comments.first { $0.id == id }
-        case .updateRelease, .stopUpdateRelease:
+        case .updateRelease, .stopUpdateRelease, .generateAAB, .stopGenerateAAB:
             break
         }
     }

@@ -151,20 +151,52 @@ final class GitHubIssuesModel: ObservableObject {
 
     private static let apkCommitsKey = "githubIssues.apkCommits"
 
-    /// The commit each APK uploaded by "Update with latest code" was built from, keyed by asset ID.
+    /// The commit each APK uploaded by "Upload new APK" was built from, keyed by asset ID.
     /// A new upload gets a new asset ID, so an entry never describes a different file.
     @Published private(set) var apkCommits: [GitHubRelease.Asset.ID: String] = {
         let saved = UserDefaults.standard.dictionary(forKey: "githubIssues.apkCommits") as? [String: String] ?? [:]
         return Dictionary(uniqueKeysWithValues: saved.compactMap { key, value in Int(key).map { ($0, value) } })
     }()
 
-    /// "Update with latest code" runs, keyed by release ID.
+    /// "Upload new APK" runs, keyed by release ID.
     @Published private(set) var apkUpdates: [GitHubRelease.ID: ReleaseAPKUpdater.Progress] = [:]
     private var apkUpdateTasks: [GitHubRelease.ID: Task<Void, Never>] = [:]
 
+    /// The "Generate AAB" run, or how the last one went.
+    @Published private(set) var aabBuild: ReleaseAPKUpdater.Progress?
+    private var aabBuildTask: Task<Void, Never>?
+
+    /// The APK upload and the AAB build never run at the same time.
+    private var isBuildingRelease: Bool {
+        aabBuild?.isRunning == true || apkUpdates.values.contains(where: \.isRunning)
+    }
+
+    /// Builds a signed app bundle for Google Play and puts it on the Desktop.
+    func generateAAB(_ options: ReleaseAABBuilder.Options) {
+        guard !isBuildingRelease else { return }
+        apkUpdates = [:]
+        aabBuild = .init(status: "Starting", isRunning: true)
+        aabBuildTask = Task {
+            await ReleaseAABBuilder.run(options) { [weak self] progress in
+                self?.aabBuild = progress
+            }
+            aabBuildTask = nil
+        }
+    }
+
+    /// Stop on a running AAB build, offered only until the version code is pushed.
+    func stopAAB() {
+        guard var progress = aabBuild, progress.isRunning, progress.canStop else { return }
+        progress.status = "Stopping"
+        progress.canStop = false
+        aabBuild = progress
+        aabBuildTask?.cancel()
+    }
+
     /// Builds the latest main, signs it with the release key and replaces the release's APK.
     func updateReleaseAPK(_ release: GitHubRelease) {
-        guard apkUpdates[release.id]?.isRunning != true else { return }
+        guard !isBuildingRelease else { return }
+        aabBuild = nil
         apkUpdates[release.id] = .init(status: "Starting", isRunning: true)
         apkUpdateTasks[release.id] = Task {
             defer { apkUpdateTasks[release.id] = nil }
@@ -181,7 +213,7 @@ final class GitHubIssuesModel: ObservableObject {
             // The run also closes pending-release issues, so reload the issue list too.
             guard apkUpdates[release.id]?.error == nil else { return }
             refreshCurrent()
-            // Show "✓ Updated" for a moment, then go back to the normal button.
+            // Show "✓ Uploaded" for a moment, then go back to the normal button.
             try? await Task.sleep(for: .seconds(5))
             if let progress = apkUpdates[release.id], !progress.isRunning, progress.error == nil {
                 apkUpdates[release.id] = nil

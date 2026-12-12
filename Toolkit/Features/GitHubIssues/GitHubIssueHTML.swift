@@ -13,10 +13,13 @@ enum GitHubIssueHTML {
         /// The inline editor's Save, with the text as typed.
         case saveEdit(String)
         case cancelEdit
-        /// The release page's "Update with latest code" button.
+        /// The release page's "Upload new APK" button.
         case updateRelease
         /// Stop, next to the running update.
         case stopUpdateRelease
+        /// The release page's "Generate AAB" button, and Stop next to the running build.
+        case generateAAB
+        case stopGenerateAAB
         /// `index` is the image's position on the page, to find it again after a reload.
         case image(URL, index: Int)
 
@@ -47,6 +50,10 @@ enum GitHubIssueHTML {
                     self = .updateRelease
                 case "stop-update-release":
                     self = .stopUpdateRelease
+                case "generate-aab":
+                    self = .generateAAB
+                case "stop-generate-aab":
+                    self = .stopGenerateAAB
                 case "delete-comment":
                     guard let id = Int(url.lastPathComponent) else { return nil }
                     self = .deleteComment(id: id)
@@ -127,6 +134,7 @@ enum GitHubIssueHTML {
         isLatest: Bool,
         editor: PostEditor? = nil,
         update: ReleaseAPKUpdater.Progress? = nil,
+        aab: ReleaseAPKUpdater.Progress? = nil,
         assetCommits: [GitHubRelease.Asset.ID: String] = [:]
     ) -> String {
         var badges = "<span class=\"chip tag\">\(tagIcon)\(escape(release.tagName))</span>"
@@ -137,20 +145,22 @@ enum GitHubIssueHTML {
         var updateControls = ""
         var updateStatus = ""
         if isLatest {
+            // Only one runs at a time, so the other's button is hidden meanwhile.
             if let update, update.isRunning {
-                updateControls = "<span class=\"update-button running\"><span class=\"spinner\"></span>\(escape(update.status))</span>"
-                if update.canStop {
-                    updateControls = "<span class=\"update-controls\">\(updateControls)<a class=\"update-button stop\" href=\"toolkit-action://stop-update-release\">Stop</a></span>"
-                }
-            } else if let update, update.error == nil, !update.stopped {
-                updateControls = "<a class=\"update-button done\" href=\"toolkit-action://update-release\" title=\"Update again\">✓ Updated</a>"
+                updateControls = runningControls(update, stop: "stop-update-release")
+            } else if let aab, aab.isRunning {
+                updateControls = runningControls(aab, stop: "stop-generate-aab")
             } else {
-                updateControls = "<a class=\"update-button\" href=\"toolkit-action://update-release\">Update with latest code</a>"
-                if let update {
-                    let kind = update.stopped ? "" : update.error == nil ? "done" : "failed"
-                    updateStatus = "<p class=\"update-status \(kind)\">\(escape(update.error ?? update.status))</p>"
+                if let update, update.error == nil, !update.stopped {
+                    updateControls = "<a class=\"update-button done\" href=\"toolkit-action://update-release\" title=\"Upload again\">✓ Uploaded</a>"
+                } else {
+                    updateControls = "<a class=\"update-button\" href=\"toolkit-action://update-release\">Upload new APK</a>"
+                    if let update { updateStatus += statusLine(update) }
                 }
+                updateControls += "<a class=\"update-button\" href=\"toolkit-action://generate-aab\">Generate AAB</a>"
+                if let aab { updateStatus += statusLine(aab) }
             }
+            updateControls = "<span class=\"update-controls\">\(updateControls)</span>"
         }
         var byline: [String] = []
         if let author = release.author { byline.append(escape(author.login)) }
@@ -209,6 +219,18 @@ enum GitHubIssueHTML {
         </body>
         </html>
         """
+    }
+
+    /// A running job's current step, with Stop while it can still be stopped.
+    private static func runningControls(_ progress: ReleaseAPKUpdater.Progress, stop: String) -> String {
+        "<span class=\"update-button running\"><span class=\"spinner\"></span>\(escape(progress.status))</span>"
+            + (progress.canStop ? "<a class=\"update-button stop\" href=\"toolkit-action://\(stop)\">Stop</a>" : "")
+    }
+
+    /// How a finished job went.
+    private static func statusLine(_ progress: ReleaseAPKUpdater.Progress) -> String {
+        let kind = progress.stopped ? "" : progress.error == nil ? "done" : "failed"
+        return "<p class=\"update-status \(kind)\">\(escape(progress.error ?? progress.status))</p>"
     }
 
     /// "12.3 MB": one decimal place, in the 1024-based units GitHub shows.
