@@ -4,7 +4,8 @@ import Carbon.HIToolbox
 
 /// Hard-coded global shortcuts that snap the focused window of the frontmost app.
 /// ⌥← left half, ⌥→ right half, ⌥↑ maximize, ⌥↓ minimize.
-/// Also ⌘⎋ to put the computer to sleep, ⌥R to restart, ⌥Q to quit and ⌥⇧Q to force quit the frontmost app.
+/// Also ⌘⎋ to put the computer to sleep, ⌥R to restart, ⌥Q to quit and ⌥⇧Q to force quit the frontmost app,
+/// and ⌘ + brightness keys to change the external monitor's brightness.
 @MainActor
 final class WindowShortcutsFeature: AppFeature {
     let id = "window-shortcuts"
@@ -70,11 +71,15 @@ final class WindowShortcutsFeature: AppFeature {
     static let forceQuitAppShortcutTitle = "Force quit focused app"
     static let openEnpassShortcutSymbol = "⌥ E"
     static let openEnpassShortcutTitle = "Open Enpass"
+    static let monitorBrightnessShortcutSymbol = "⌘ ☀"
+    static let monitorBrightnessShortcutTitle = "Change external monitor brightness"
     private static let enpassBundleIdentifier = "in.sinew.Enpass-Desktop"
 
     private var hotKeys: [HotKey] = []
+    private let monitorBrightnessKeys = MonitorBrightnessKeys()
 
     func start() {
+        monitorBrightnessKeys.start()
         guard hotKeys.isEmpty else { return }
         hotKeys = Placement.allCases.compactMap { placement in
             HotKey(
@@ -151,6 +156,7 @@ final class WindowShortcutsFeature: AppFeature {
     }
 
     func stop() {
+        monitorBrightnessKeys.stop()
         // HotKey unregisters itself on deinit.
         hotKeys.removeAll()
         restartTask?.cancel()
