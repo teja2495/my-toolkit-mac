@@ -120,6 +120,11 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         // Text boxes keep their own menu (cut, copy, paste).
         if hit is NSTextView || hit is NSTextField { return event }
         if state.source == .gmail {
+            // Over an opened picture: its own menu, not the email's underneath.
+            if let preview = gmail.preview {
+                NSMenu.popUpContextMenu(gmailImageMenu(for: preview), with: event, for: hit)
+                return nil
+            }
             // In the open email: Archive and Delete. List rows have their own menu (SwiftUI);
             // elsewhere there's none.
             var view: NSView? = hit
@@ -201,6 +206,24 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         let width = (right + left * 0.6).rounded()
         state.railWidth = width
         window.minSize = CGSize(width: 760 + width, height: 460)
+    }
+
+    /// Copy to Clipboard and Download to Desktop for a picture opened from an email.
+    private func gmailImageMenu(for preview: GmailModel.PreviewImage) -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(ClosureMenuItem("Copy to Clipboard", symbol: "doc.on.doc") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([preview.image])
+        })
+        menu.addItem(ClosureMenuItem("Download to Desktop", symbol: "arrow.down.circle") {
+            do {
+                let saved = try GmailModel.copyToDesktop(preview.file)
+                NSWorkspace.shared.activateFileViewerSelecting([saved])
+            } catch {
+                NSSound.beep()
+            }
+        })
+        return menu
     }
 
     /// Archive (or Move to Inbox) and Delete for the open conversation.

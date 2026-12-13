@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -40,6 +41,15 @@ final class GmailModel: ObservableObject {
         didSet { if selection != oldValue { loadDetail() } }
     }
     @Published private(set) var detail: DetailState = .none
+    /// A picture opened from an attachment, shown over the whole window, sidebar included.
+    @Published var preview: PreviewImage?
+
+    struct PreviewImage: Identifiable {
+        let id = UUID()
+        let name: String
+        let image: NSImage
+        let file: URL
+    }
 
     private var client: GmailClient?
     private var clientPassword: String?

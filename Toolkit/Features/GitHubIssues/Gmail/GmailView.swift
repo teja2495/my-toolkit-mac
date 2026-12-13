@@ -8,8 +8,6 @@ struct GmailView: View {
     /// Drafts an issue from a thread and creates it on GitHub. Nil hides the button.
     var convertToIssue: ((GmailThread) async throws -> Void)?
     @State private var columnVisibility = NavigationSplitViewVisibility.all
-    /// A picture opened from an attachment, shown over the whole window, sidebar included.
-    @State private var preview: GmailImagePreview.Item?
 
     var body: some View {
         Group {
@@ -22,13 +20,14 @@ struct GmailView: View {
                     detail
                 }
                 .overlay {
-                    if let preview {
-                        GmailImagePreview(item: preview) { self.preview = nil }
+                    if let preview = model.preview {
+                        GmailImagePreview(item: preview) { model.preview = nil }
                             .transition(.opacity)
                     }
                 }
-                .animation(.easeOut(duration: 0.15), value: preview?.id)
-                .onChange(of: model.selection) { preview = nil }
+                .animation(.easeOut(duration: 0.15), value: model.preview?.id)
+                .onChange(of: model.selection) { model.preview = nil }
+                .onDisappear { model.preview = nil }
             } else {
                 MessageView(
                     systemImage: "envelope.badge.shield.half.filled",
@@ -255,7 +254,7 @@ struct GmailView: View {
                 Button("Try Again") { model.reloadDetail() }
             }
         case .loaded(let thread):
-            GmailThreadFeed(model: model, thread: thread, preview: $preview)
+            GmailThreadFeed(model: model, thread: thread)
         }
     }
 }
@@ -464,7 +463,6 @@ private struct GmailThreadFeed: View {
     @State private var webFrame: CGRect = .zero
     @State private var headerBottom: CGFloat = 0
     @State private var composerTop: CGFloat = 0
-    @Binding var preview: GmailImagePreview.Item?
 
     var body: some View {
         let page = model.page(for: thread)
@@ -528,10 +526,10 @@ extension GmailThreadFeed {
             let type = attachment.mimeType.lowercased()
             if type.hasPrefix("image/"), let image = NSImage(contentsOf: file) {
                 // Pictures open here, over the conversation.
-                preview = GmailImagePreview.Item(name: attachment.name, image: image)
+                model.preview = GmailModel.PreviewImage(name: attachment.name, image: image, file: file)
             } else {
                 // Videos and other files are saved to the Desktop and shown in Finder.
-                let saved = try Self.copyToDesktop(file)
+                let saved = try GmailModel.copyToDesktop(file)
                 NSWorkspace.shared.activateFileViewerSelecting([saved])
             }
             return nil
@@ -541,9 +539,9 @@ extension GmailThreadFeed {
     }
 }
 
-extension GmailThreadFeed {
+extension GmailModel {
     /// Copies a file onto the Desktop, adding " 2", " 3"… to the name if one is already there.
-    fileprivate static func copyToDesktop(_ file: URL) throws -> URL {
+    static func copyToDesktop(_ file: URL) throws -> URL {
         let fileManager = FileManager.default
         let folder = fileManager.urls(for: .desktopDirectory, in: .userDomainMask)[0]
         let base = file.deletingPathExtension().lastPathComponent
@@ -561,14 +559,9 @@ extension GmailThreadFeed {
 }
 
 /// A picture from an email, shown over the conversation. Click outside it or press Escape to close.
+/// Its right-click menu comes from the window controller.
 private struct GmailImagePreview: View {
-    struct Item: Identifiable {
-        let id = UUID()
-        let name: String
-        let image: NSImage
-    }
-
-    let item: Item
+    let item: GmailModel.PreviewImage
     let close: () -> Void
 
     var body: some View {
