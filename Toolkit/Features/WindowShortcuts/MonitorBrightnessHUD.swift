@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Brief brightness indicator shown near the bottom of the external monitor.
+/// Brief brightness indicator shown near the bottom of the display being changed.
 @MainActor
 final class MonitorBrightnessHUD {
     private static let size = NSSize(width: 230, height: 44)
@@ -9,8 +9,8 @@ final class MonitorBrightnessHUD {
     private var panel: NSPanel?
     private var hideWorkItem: DispatchWorkItem?
 
-    func show(level: Double) {
-        guard let screen = NSScreen.screens.first(where: { !Self.isBuiltIn($0) }) else { return }
+    func show(level: Double, onBuiltInDisplay: Bool) {
+        guard let screen = NSScreen.screens.first(where: { Self.isBuiltIn($0) == onBuiltInDisplay }) else { return }
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.contentView = NSHostingView(rootView: MonitorBrightnessHUDView(level: level))

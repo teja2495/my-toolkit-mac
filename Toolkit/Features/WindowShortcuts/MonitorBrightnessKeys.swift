@@ -1,7 +1,7 @@
 import AppKit
 
-/// Cmd + brightness keys change the external monitor's brightness. Plain presses are passed through,
-/// so they keep changing the built-in display.
+/// While an external monitor is connected, the brightness keys change that monitor and
+/// Cmd + brightness keys change the built-in display. Otherwise the keys are left to macOS.
 @MainActor
 final class MonitorBrightnessKeys {
     private enum Key {
@@ -14,7 +14,9 @@ final class MonitorBrightnessKeys {
         case keyboard
     }
 
-    private static let stepPercent = 5
+    private static let monitorStepPercent = 5
+    /// Same step size macOS uses.
+    private static let builtInStep: Float = 1 / 16
     /// NX_SYSDEFINED, which carries media keys.
     private static let systemDefinedType: UInt32 = 14
 
@@ -23,7 +25,7 @@ final class MonitorBrightnessKeys {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var screenObserver: NSObjectProtocol?
-    /// Keys whose press was swallowed; their release is swallowed too, even if Cmd was let go first.
+    /// Keys whose press was swallowed; their release is swallowed too, even if modifiers changed.
     private var heldKeys: Set<Key> = []
     private var lastPress: (source: Source, date: Date)?
 
@@ -110,7 +112,7 @@ final class MonitorBrightnessKeys {
         guard isDown else { return heldKeys.remove(key) != nil }
 
         let modifiers = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-        guard modifiers == .maskCommand, ddc.isAvailable else { return false }
+        guard modifiers.isEmpty || modifiers == .maskCommand, ddc.isAvailable else { return false }
         heldKeys.insert(key)
 
         // Some keyboards report one press as both a media key and a regular key; count it once.
@@ -120,9 +122,18 @@ final class MonitorBrightnessKeys {
         }
         lastPress = (source, now)
 
-        ddc.adjust(byPercent: key == .up ? Self.stepPercent : -Self.stepPercent) { [weak self] level in
+        if modifiers == .maskCommand {
+            let change = key == .up ? Self.builtInStep : -Self.builtInStep
+            if let level = BuiltInDisplayBrightness.adjust(by: change) {
+                hud.show(level: level, onBuiltInDisplay: true)
+            }
+            return true
+        }
+
+        let percent = key == .up ? Self.monitorStepPercent : -Self.monitorStepPercent
+        ddc.adjust(byPercent: percent) { [weak self] level in
             guard let self, self.eventTap != nil else { return }
-            self.hud.show(level: level)
+            self.hud.show(level: level, onBuiltInDisplay: false)
         }
         return true
     }
