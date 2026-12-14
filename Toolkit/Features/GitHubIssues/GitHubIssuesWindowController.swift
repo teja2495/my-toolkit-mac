@@ -1182,7 +1182,7 @@ private struct IssueFeed: View {
     @State private var commentToDelete: GitHubComment?
     @State private var actionError: String?
     @State private var closeError: String?
-    /// Goes up each time the comment box should take the keyboard.
+    /// Goes up each time the comment box should offer the existing-feature reply.
     @State private var replyRequest = 0
     /// The page is rebuilt only when what it shows changes, not on every layout pass
     /// (resizing the window re-renders this view each frame).
@@ -1270,7 +1270,7 @@ private struct IssueFeed: View {
             VStack(spacing: 0) {
                 CommentComposer(
                     model: model, issue: detail.issue, participants: detail.participants,
-                    focusRequest: replyRequest
+                    existingFeatureReplyRequest: replyRequest
                 )
                     .id(detail.issue.id)
             }
@@ -1869,7 +1869,7 @@ private struct IssueHeader: View {
 
 /// Every repository label, in two fixed groups (each wraps when the pane is narrow). Tap a label
 /// to add it to the issue or remove it; changes save together shortly after the last tap.
-/// Adding `existing-feature` saves right away, closes the issue as not planned and starts a reply.
+/// Adding `existing-feature` saves right away, closes the issue as not planned and fills in a reply to send.
 private struct LabelToggleRow: View {
     @ObservedObject var model: GitHubIssuesModel
     let issue: GitHubIssue
@@ -2207,8 +2207,10 @@ private struct CommentComposer: View {
     @ObservedObject var model: GitHubIssuesModel
     let issue: GitHubIssue
     let participants: [GitHubUser]
-    /// A change puts the cursor in the box.
-    let focusRequest: Int
+    /// A change fills in the existing-feature reply (never sent automatically) and focuses the box.
+    let existingFeatureReplyRequest: Int
+
+    private static let existingFeatureReply = "You can already do this."
 
     @State private var text = ""
     @State private var isPosting = false
@@ -2340,7 +2342,11 @@ private struct CommentComposer: View {
         .padding(.horizontal, 32)
         .padding(.top, 12)
         .padding(.bottom, 14)
-        .onChange(of: focusRequest) { isFocused = true }
+        .onChange(of: existingFeatureReplyRequest) {
+            // Keep anything already typed.
+            if trimmed.isEmpty { text = Self.existingFeatureReply }
+            isFocused = true
+        }
     }
 
     private func insert(_ user: GitHubUser) {
