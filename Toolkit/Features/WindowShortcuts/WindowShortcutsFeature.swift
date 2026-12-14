@@ -80,6 +80,12 @@ final class WindowShortcutsFeature: AppFeature {
     private var hotKeys: [HotKey] = []
     private let monitorBrightnessKeys = MonitorBrightnessKeys()
 
+    /// Whether connecting the external monitor sets its brightness from the room light.
+    var isMonitorAutoBrightnessEnabled: Bool {
+        get { monitorBrightnessKeys.isAutoBrightnessEnabled }
+        set { monitorBrightnessKeys.isAutoBrightnessEnabled = newValue }
+    }
+
     func start() {
         monitorBrightnessKeys.start()
         guard hotKeys.isEmpty else { return }

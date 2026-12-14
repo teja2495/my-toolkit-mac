@@ -14,7 +14,7 @@ final class MonitorBrightnessKeys {
         case keyboard
     }
 
-    private static let monitorStepPercent = 5
+    private static let monitorStep = 0.05
     /// Same step size macOS uses.
     private static let builtInStep: Float = 1 / 16
     /// NX_SYSDEFINED, which carries media keys.
@@ -22,6 +22,12 @@ final class MonitorBrightnessKeys {
 
     private let ddc = ExternalMonitorDDC()
     private let hud = MonitorBrightnessHUD()
+    private lazy var lightSensor = AmbientLightSensor()
+    private lazy var autoBrightness = MonitorAutoBrightness(
+        readLux: { [weak self] in self?.lightSensor.lux() },
+        currentLevel: { [ddc] in ddc.level },
+        setLevel: { [ddc] in ddc.setLevel($0) }
+    )
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var screenObserver: NSObjectProtocol?
@@ -29,11 +35,30 @@ final class MonitorBrightnessKeys {
     private var heldKeys: Set<Key> = []
     private var lastPress: (source: Source, date: Date)?
 
+    var isAutoBrightnessEnabled = false {
+        didSet { updateAutoBrightness() }
+    }
+
+    private func updateAutoBrightness() {
+        if eventTap != nil, isAutoBrightnessEnabled {
+            // After a restart, an attached monitor counts as newly connected; otherwise opening
+            // Toolkit leaves the brightness alone.
+            autoBrightness.start(
+                isConnected: Self.isMonitorConnected,
+                setsLevelNow: ProcessInfo.processInfo.systemUptime < 300
+            )
+        } else {
+            autoBrightness.stop()
+        }
+    }
+
     func start() {
         guard eventTap == nil else { return }
         installTap()
         guard eventTap != nil else { return }
 
+        ddc.onReady = { [weak self] in self?.autoBrightness.monitorIsReady() }
+        updateAutoBrightness()
         ddc.refresh()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -41,7 +66,9 @@ final class MonitorBrightnessKeys {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let ddc = self?.ddc else { return }
+                guard let self else { return }
+                let ddc = self.ddc
+                self.autoBrightness.connectionChanged(isConnected: Self.isMonitorConnected)
                 ddc.refresh()
                 // A newly connected monitor may not answer DDC right away.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { ddc.refresh() }
@@ -59,6 +86,7 @@ final class MonitorBrightnessKeys {
         }
         eventTap = nil
         runLoopSource = nil
+        updateAutoBrightness()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
         }
@@ -66,6 +94,13 @@ final class MonitorBrightnessKeys {
         heldKeys.removeAll()
         lastPress = nil
         hud.hide()
+    }
+
+    private static var isMonitorConnected: Bool {
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(displays.count), &displays, &count) == .success else { return false }
+        return displays.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
     }
 
     private func installTap() {
@@ -112,7 +147,12 @@ final class MonitorBrightnessKeys {
         guard isDown else { return heldKeys.remove(key) != nil }
 
         let modifiers = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-        guard modifiers.isEmpty || modifiers == .maskCommand, ddc.isAvailable else { return false }
+        guard modifiers.isEmpty || modifiers == .maskCommand else { return false }
+        guard ddc.isAvailable else {
+            // Leave this press to macOS, but look again in case a connected monitor was missed.
+            ddc.refresh()
+            return false
+        }
         heldKeys.insert(key)
 
         // Some keyboards report one press as both a media key and a regular key; count it once.
@@ -130,10 +170,9 @@ final class MonitorBrightnessKeys {
             return true
         }
 
-        let percent = key == .up ? Self.monitorStepPercent : -Self.monitorStepPercent
-        ddc.adjust(byPercent: percent) { [weak self] level in
-            guard let self, self.eventTap != nil else { return }
-            self.hud.show(level: level, onBuiltInDisplay: false)
+        if let level = ddc.adjust(by: key == .up ? Self.monitorStep : -Self.monitorStep) {
+            hud.show(level: level, onBuiltInDisplay: false)
+            autoBrightness.userChangedLevel()
         }
         return true
     }

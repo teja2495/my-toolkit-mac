@@ -7,13 +7,12 @@ import Foundation
 /// main's `RELEASE_NOTES.md` differs from the release body, the body is replaced with it. At the
 /// end it optionally closes the open `pending-release` issues, since the release now ships their fixes.
 ///
-/// The build runs in a temporary git worktree of origin/main, so your quick-search checkout
-/// (and any uncommitted work in it) is left alone. The full log goes to
+/// The build runs in a separate git worktree of origin/main (see `ReleaseBuildFolder`), so your
+/// quick-search checkout (and any uncommitted work in it) is left alone. The full log goes to
 /// ~/Library/Logs/Toolkit/release-apk-update.log.
 enum ReleaseAPKUpdater {
     struct Options: Equatable {
         var closePendingIssues = true
-        /// Off by default: the APK normally keeps the release's version code.
         var bumpVersionCode = false
     }
 
@@ -171,7 +170,7 @@ enum ReleaseAPKUpdater {
     }
 
     /// Stops the script: its running command (git, Gradle's client, apksigner) first, so the
-    /// script doesn't wait for it, then the script, whose EXIT trap removes the worktree.
+    /// script doesn't wait for it, then the script, whose EXIT trap cleans up.
     /// Once the upload has started the stop is ignored (see `UPLOADING` in the script).
     nonisolated private static func stop(pid: Int32) {
         let pkill = Process()
@@ -183,7 +182,7 @@ enum ReleaseAPKUpdater {
     }
 
     /// `$1` is the release tag. `$2`: close the pending-release issues. `$3`: raise the version code. Lines starting with STEP / ERROR / DONE drive the UI.
-    private static let script = #"""
+    private static let script = ReleaseBuildFolder.functions + #"""
     set -euo pipefail
     TAG="$1"
     CLOSE_ISSUES="$2"
@@ -219,7 +218,6 @@ enum ReleaseAPKUpdater {
 
     WORK="$(mktemp -d "${TMPDIR:-/tmp}/qs-release-apk.XXXXXX")"
     cleanup() {
-      git -C "$SRC" worktree remove --force "$WORK/src" >/dev/null 2>&1 || true
       git -C "$SRC" worktree remove --force "$WORK/main" >/dev/null 2>&1 || true
       rm -rf "$WORK"
     }
@@ -230,30 +228,29 @@ enum ReleaseAPKUpdater {
 
     echo "STEP Fetching main"
     git -C "$SRC" fetch --quiet origin main || fail "Couldn't fetch origin/main."
-    git -C "$SRC" worktree add --quiet --detach "$WORK/src" origin/main || fail "Couldn't check out origin/main."
-    BUILT_FROM="$(git -C "$WORK/src" rev-parse HEAD)"
-    COMMIT="$(git -C "$WORK/src" rev-parse --short HEAD)"
+    prepare_build_folder origin/main
+    BUILT_FROM="$(git -C "$BUILD" rev-parse HEAD)"
+    COMMIT="$(git -C "$BUILD" rev-parse --short HEAD)"
 
-    VERSION="$(grep -E 'versionName *= *"' "$WORK/src/app/build.gradle.kts" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+    VERSION="$(grep -E 'versionName *= *"' "$BUILD/app/build.gradle.kts" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
     [ "v$VERSION" = "$TAG" ] || fail "main is at version $VERSION, not ${TAG#v}, so its build doesn't belong in $TAG."
-    cp "$SRC/local.properties" "$WORK/src/local.properties" 2>/dev/null || true
 
     CODE=0
     if [ "$BUMP" = 1 ]; then
-      MAIN_CODE="$(version_code "$WORK/src")"
+      MAIN_CODE="$(version_code "$BUILD")"
       [ -n "$MAIN_CODE" ] || fail "Couldn't read the version code from $GRADLE_FILE."
       CODE=$((MAIN_CODE + 1))
-      set_version_code "$WORK/src" "$CODE"
-      [ "$(version_code "$WORK/src")" = "$CODE" ] || fail "Couldn't update the version code."
+      set_version_code "$BUILD" "$CODE"
+      [ "$(version_code "$BUILD")" = "$CODE" ] || fail "Couldn't update the version code."
     fi
 
     echo "STEP Building APK"
-    cd "$WORK/src"
-    ./gradlew --quiet --console=plain assembleStandardRelease || fail "The Gradle build failed."
-    BUILT="$WORK/src/app/build/outputs/apk/standard/release/$BUILT_NAME"
+    cd "$BUILD"
+    ./gradlew --quiet --console=plain --build-cache assembleStandardRelease || fail "The Gradle build failed."
+    BUILT="$BUILD/app/build/outputs/apk/standard/release/$BUILT_NAME"
     [ -f "$BUILT" ] || fail "The build didn't produce $BUILT_NAME."
     APK="$WORK/$APK_NAME"
-    mv "$BUILT" "$APK" || fail "Couldn't rename the APK to $APK_NAME."
+    cp "$BUILT" "$APK" || fail "Couldn't copy the APK to $APK_NAME."
 
     # Gradle's release build is signed with the debug key; re-sign with the release key.
     echo "STEP Signing APK"
@@ -308,7 +305,7 @@ enum ReleaseAPKUpdater {
 
     # The APK ships main's RELEASE_NOTES.md, so the release body should match it.
     echo "STEP Checking release notes"
-    NOTES="$WORK/src/app/src/main/assets/RELEASE_NOTES.md"
+    NOTES="$BUILD/app/src/main/assets/RELEASE_NOTES.md"
     NOTES_UPDATED=0
     if [ -s "$NOTES" ]; then
       BODY="$(gh release view "$TAG" --repo "$REPO" --json body --jq '.body')" \

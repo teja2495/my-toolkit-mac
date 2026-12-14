@@ -5,13 +5,13 @@ import Foundation
 /// which is committed and pushed to main only once the signed bundle is ready. The release notes
 /// are copied to the clipboard at the end.
 ///
-/// Like `ReleaseAPKUpdater`, it builds committed code in a temporary git worktree. The full log goes
+/// Like `ReleaseAPKUpdater`, it builds committed code in `ReleaseBuildFolder`. The full log goes
 /// to ~/Library/Logs/Toolkit/release-aab-build.log.
 enum ReleaseAABBuilder {
     struct Options: Equatable {
         /// Switch the quick-search checkout to main and build that, instead of the current branch.
         var checkoutMain = true
-        var bumpVersionCode = true
+        var bumpVersionCode = false
     }
 
     static let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -55,7 +55,7 @@ enum ReleaseAABBuilder {
 
     /// `$1`: check out main first. `$2`: raise the version code. Lines starting with STEP / ERROR /
     /// DONE drive the UI.
-    private static let script = #"""
+    private static let script = ReleaseBuildFolder.functions + #"""
     set -euo pipefail
     CHECKOUT_MAIN="$1"
     BUMP="$2"
@@ -85,7 +85,6 @@ enum ReleaseAABBuilder {
 
     WORK="$(mktemp -d "${TMPDIR:-/tmp}/qs-release-aab.XXXXXX")"
     cleanup() {
-      git -C "$SRC" worktree remove --force "$WORK/src" >/dev/null 2>&1 || true
       git -C "$SRC" worktree remove --force "$WORK/main" >/dev/null 2>&1 || true
       rm -rf "$WORK"
     }
@@ -118,27 +117,28 @@ enum ReleaseAABBuilder {
       REF=HEAD
     fi
     COMMIT="$(git -C "$SRC" rev-parse "$REF")"
-    git -C "$SRC" worktree add --quiet --detach "$WORK/src" "$COMMIT" || fail "Couldn't check out $BRANCH for the build."
+    prepare_build_folder "$COMMIT"
     git -C "$SRC" worktree add --quiet --detach "$WORK/main" origin/main || fail "Couldn't check out origin/main."
-    cp "$SRC/local.properties" "$WORK/src/local.properties" 2>/dev/null || true
 
-    VERSION="$(sed -nE 's/^ *versionName *= *"([^"]+)".*/\1/p' "$WORK/src/$GRADLE_FILE" | head -1)"
-    CODE="$(version_code "$WORK/src")"
+    VERSION="$(sed -nE 's/^ *versionName *= *"([^"]+)".*/\1/p' "$BUILD/$GRADLE_FILE" | head -1)"
+    CODE="$(version_code "$BUILD")"
     MAIN_CODE="$(version_code "$WORK/main")"
     [ -n "$VERSION" ] && [ -n "$CODE" ] && [ -n "$MAIN_CODE" ] || fail "Couldn't read the version from $GRADLE_FILE."
     if [ "$BUMP" = 1 ]; then
       # A branch can be behind main, whose code may already be on Google Play.
       [ "$CODE" -ge "$MAIN_CODE" ] || CODE="$MAIN_CODE"
       CODE=$((CODE + 1))
-      set_version_code "$WORK/src" "$CODE"
-      [ "$(version_code "$WORK/src")" = "$CODE" ] || fail "Couldn't update the version code."
+      set_version_code "$BUILD" "$CODE"
+      [ "$(version_code "$BUILD")" = "$CODE" ] || fail "Couldn't update the version code."
     fi
 
     echo "STEP Building AAB"
-    cd "$WORK/src"
-    ./gradlew --quiet --console=plain bundleStandardRelease || fail "The Gradle build failed."
-    AAB="$WORK/src/app/build/outputs/bundle/standardRelease/app-standard-release.aab"
-    [ -f "$AAB" ] || fail "The build didn't produce app-standard-release.aab."
+    cd "$BUILD"
+    ./gradlew --quiet --console=plain --build-cache bundleStandardRelease || fail "The Gradle build failed."
+    BUILT="$BUILD/app/build/outputs/bundle/standardRelease/app-standard-release.aab"
+    [ -f "$BUILT" ] || fail "The build didn't produce app-standard-release.aab."
+    AAB="$WORK/app-standard-release.aab"
+    cp "$BUILT" "$AAB" || fail "Couldn't copy the AAB."
 
     # Gradle's release build is signed with the debug key; replace that with the upload key.
     echo "STEP Signing AAB"
@@ -170,7 +170,7 @@ enum ReleaseAABBuilder {
 
     NAME="quick-search-v$VERSION-$CODE.aab"
     mv -f "$AAB" "$HOME/Desktop/$NAME" || fail "Couldn't move the AAB to the Desktop ($PUSHED)."
-    NOTES="$WORK/src/app/src/main/assets/RELEASE_NOTES.md"
+    NOTES="$BUILD/app/src/main/assets/RELEASE_NOTES.md"
     COPIED="no release notes to copy"
     if [ -s "$NOTES" ]; then
       if LC_ALL=en_US.UTF-8 pbcopy < "$NOTES"; then COPIED="release notes copied"; else COPIED="couldn't copy the release notes"; fi

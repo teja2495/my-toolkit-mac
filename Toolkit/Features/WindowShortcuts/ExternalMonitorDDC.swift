@@ -17,16 +17,18 @@ nonisolated final class ExternalMonitorDDC: @unchecked Sendable {
     }
 
     private struct Monitor {
+        let entryID: UInt64
         let service: CFTypeRef
-        var brightness: Int
-        var maximum: Int
+        let maximum: Int
     }
 
     private static let chipAddress: UInt32 = 0x37
     private static let hostAddress: UInt32 = 0x51
     private static let brightnessCode: UInt8 = 0x10
-    /// The monitor's own buttons can change brightness, so re-read it after a pause between presses.
-    private static let cacheLifetime: TimeInterval = 5
+    /// Monitors can return garbage for several reads in a row, so reads are retried in short bursts.
+    private static let readAttempts = 4
+    private static let maximumRetries = 40
+    private static let retryInterval: TimeInterval = 0.5
 
     private static let functions: Functions? = {
         guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY),
@@ -44,71 +46,137 @@ nonisolated final class ExternalMonitorDDC: @unchecked Sendable {
 
     // Guarded by `lock`.
     private let lock = NSLock()
-    private var pendingPercent = 0
-    private var available = false
+    /// Brightness (0...1) the monitor has or is being set to; nil until a monitor has answered.
+    private var targetLevel: Double?
+    private var writeQueued = false
+    private var refreshQueued = false
 
     // Only touched on `queue`.
     private var monitors: [Monitor] = []
-    private var lastAdjustment = Date.distantPast
+    private var retriesLeft = 0
+    private var retryScheduled = false
 
-    /// Whether a monitor answered a brightness request at the last refresh.
-    var isAvailable: Bool {
-        lock.withLock { available }
-    }
+    /// Called on the main queue after looking for monitors, when one can be controlled.
+    @MainActor var onReady: (() -> Void)?
 
-    /// Looks for monitors again. Call when displays change.
+    /// Looks for monitors again and reads their brightness. Call when displays change.
     func refresh() {
-        queue.async { self.reloadMonitors() }
-    }
-
-    /// Changes brightness by a percentage of the monitor's range. Presses that arrive while a write
-    /// is in progress are combined. `completion` gets the new level (0...1) on the main queue.
-    func adjust(byPercent percent: Int, completion: @escaping @MainActor (Double) -> Void) {
-        lock.withLock { pendingPercent += percent }
+        let alreadyQueued = lock.withLock {
+            defer { refreshQueued = true }
+            return refreshQueued
+        }
+        guard !alreadyQueued else { return }
         queue.async {
-            let delta = self.lock.withLock {
-                defer { self.pendingPercent = 0 }
-                return self.pendingPercent
-            }
-            guard delta != 0, let level = self.apply(percent: delta) else { return }
-            DispatchQueue.main.async { completion(level) }
+            self.lock.withLock { self.refreshQueued = false }
+            self.retriesLeft = Self.maximumRetries
+            self.reloadMonitors()
         }
     }
 
-    private func apply(percent: Int) -> Double? {
-        if monitors.isEmpty || Date().timeIntervalSince(lastAdjustment) > Self.cacheLifetime {
-            reloadMonitors()
-        }
-        if let level = writeBrightness(changedBy: percent) { return level }
-        // The service goes stale after a reconnect or sleep.
-        reloadMonitors()
-        return writeBrightness(changedBy: percent)
+    /// Changes brightness by a fraction of the full range and returns the new level right away; the
+    /// monitor is updated in the background. Returns nil if no connected monitor has answered yet.
+    func adjust(by change: Double) -> Double? {
+        changeLevel { $0 + change }
     }
 
-    private func writeBrightness(changedBy percent: Int) -> Double? {
-        var level: Double?
-        for index in monitors.indices {
-            let monitor = monitors[index]
-            let change = Int((Double(monitor.maximum * percent) / 100).rounded())
-            let target = min(max(monitor.brightness + change, 0), monitor.maximum)
-            guard setBrightness(target, on: monitor.service) else { continue }
-            monitors[index].brightness = target
-            level = level ?? Double(target) / Double(monitor.maximum)
+    /// Sets brightness (0...1) in the background. Does nothing if no monitor has answered yet.
+    func setLevel(_ level: Double) {
+        _ = changeLevel { _ in level }
+    }
+
+    private func changeLevel(_ newLevel: (Double) -> Double) -> Double? {
+        let (level, needsWrite) = lock.withLock { () -> (Double?, Bool) in
+            guard let current = targetLevel else { return (nil, false) }
+            let level = min(max(newLevel(current), 0), 1)
+            targetLevel = level
+            defer { writeQueued = true }
+            return (level, !writeQueued)
         }
-        if level != nil { lastAdjustment = Date() }
+        if needsWrite {
+            queue.async { self.writeTargetLevel() }
+        }
         return level
     }
 
-    private func reloadMonitors() {
-        monitors = externalServices().compactMap { service in
-            guard let value = readBrightness(from: service) else { return nil }
-            return Monitor(service: service, brightness: value.current, maximum: value.maximum)
-        }
-        let found = !monitors.isEmpty
-        lock.withLock { available = found }
+    /// Whether a connected monitor has answered a brightness request.
+    var isAvailable: Bool {
+        level != nil
     }
 
-    private func externalServices() -> [CFTypeRef] {
+    /// Brightness (0...1) the monitor has or is being set to.
+    var level: Double? {
+        lock.withLock { targetLevel }
+    }
+
+    /// Writes the latest level, so presses that arrive during a write are combined into the next one.
+    private func writeTargetLevel() {
+        let target = lock.withLock {
+            writeQueued = false
+            return targetLevel
+        }
+        guard let target else { return }
+        if !write(target) {
+            // The service goes stale after a reconnect or sleep.
+            reloadMonitors(keepingLevel: true)
+            _ = write(target)
+        }
+        // Writes aren't acknowledged and can get lost, so repeat the last one once presses stop.
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.lock.withLock({ self.targetLevel == target && !self.writeQueued }) else { return }
+            _ = self.write(target)
+        }
+    }
+
+    private func write(_ level: Double) -> Bool {
+        var succeeded = !monitors.isEmpty
+        for monitor in monitors {
+            let value = Int((level * Double(monitor.maximum)).rounded())
+            if !setBrightness(value, on: monitor.service) { succeeded = false }
+        }
+        return succeeded
+    }
+
+    private func reloadMonitors(keepingLevel: Bool = false) {
+        let levelBefore = lock.withLock { targetLevel }
+        var level: Double?
+        let services = externalServices()
+        monitors = services.compactMap { entryID, service in
+            if let value = readBrightness(from: service) {
+                level = level ?? Double(value.current) / Double(value.maximum)
+                return Monitor(entryID: entryID, service: service, maximum: value.maximum)
+            }
+            // A monitor that answered before stays usable even if it returns garbage now.
+            return monitors.first { $0.entryID == entryID }.map {
+                Monitor(entryID: entryID, service: service, maximum: $0.maximum)
+            }
+        }
+        lock.withLock {
+            if monitors.isEmpty {
+                targetLevel = nil
+            } else if targetLevel == nil || (!keepingLevel && targetLevel == levelBefore) {
+                // Don't undo presses made while reading.
+                targetLevel = level ?? targetLevel
+            }
+        }
+        if monitors.count < services.count { scheduleRetry() }
+        if !monitors.isEmpty {
+            DispatchQueue.main.async { self.onReady?() }
+        }
+    }
+
+    /// Looks again later for a connected monitor that hasn't answered yet.
+    private func scheduleRetry() {
+        guard !retryScheduled, retriesLeft > 0 else { return }
+        retryScheduled = true
+        retriesLeft -= 1
+        queue.asyncAfter(deadline: .now() + Self.retryInterval) { [weak self] in
+            guard let self else { return }
+            self.retryScheduled = false
+            self.reloadMonitors()
+        }
+    }
+
+    private func externalServices() -> [(entryID: UInt64, service: CFTypeRef)] {
         guard let functions = Self.functions else { return [] }
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
@@ -116,7 +184,7 @@ nonisolated final class ExternalMonitorDDC: @unchecked Sendable {
         ) == KERN_SUCCESS else { return [] }
         defer { IOObjectRelease(iterator) }
 
-        var services: [CFTypeRef] = []
+        var services: [(entryID: UInt64, service: CFTypeRef)] = []
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
             let location = IORegistryEntryCreateCFProperty(
@@ -125,14 +193,16 @@ nonisolated final class ExternalMonitorDDC: @unchecked Sendable {
             guard location == "External",
                   let service = functions.create(kCFAllocatorDefault, entry)?.takeRetainedValue()
             else { continue }
-            services.append(service)
+            var entryID: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(entry, &entryID)
+            services.append((entryID, service))
         }
         return services
     }
 
     private func readBrightness(from service: CFTypeRef) -> (current: Int, maximum: Int)? {
         guard let functions = Self.functions else { return nil }
-        for _ in 0..<3 {
+        for _ in 0..<Self.readAttempts {
             guard send([0x82, 0x01, Self.brightnessCode], to: service) else { continue }
             var reply = [UInt8](repeating: 0, count: 11)
             let result = functions.read(

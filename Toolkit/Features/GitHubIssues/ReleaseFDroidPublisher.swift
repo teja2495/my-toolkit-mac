@@ -5,7 +5,7 @@ import Foundation
 /// F-Droid changelog, and pushes it with a new `<version>-fdroid` tag. F-Droid finds the tag and
 /// builds the app itself later. The version comes from main and is never changed here.
 ///
-/// Like `ReleaseAPKUpdater`, it builds in a temporary git worktree. The full log goes to
+/// Like `ReleaseAPKUpdater`, it builds in `ReleaseBuildFolder`. The full log goes to
 /// ~/Library/Logs/Toolkit/release-fdroid-publish.log.
 enum ReleaseFDroidPublisher {
     /// What publishing the current main would send to F-Droid.
@@ -92,7 +92,7 @@ enum ReleaseFDroidPublisher {
     """#
 
     /// `$1` is the confirmed commit of main. Lines starting with STEP / ERROR / DONE drive the UI.
-    private static let script = #"""
+    private static let script = ReleaseBuildFolder.functions + #"""
     set -euo pipefail
     COMMIT="$1"
     SRC="$HOME/Projects/quick-search"
@@ -113,7 +113,6 @@ enum ReleaseFDroidPublisher {
     UNPUSHED_TAG=""
     cleanup() {
       [ -z "$UNPUSHED_TAG" ] || git -C "$SRC" tag -d "$UNPUSHED_TAG" >/dev/null 2>&1 || true
-      git -C "$SRC" worktree remove --force "$WORK/src" >/dev/null 2>&1 || true
       rm -rf "$WORK"
     }
     trap cleanup EXIT
@@ -129,9 +128,8 @@ enum ReleaseFDroidPublisher {
     # Only committed code is published, so half-finished edits to these are probably meant to go too.
     git -C "$SRC" diff --quiet HEAD -- app/build.gradle.kts app/src/main/assets/RELEASE_NOTES.md \
       || fail "RELEASE_NOTES.md or app/build.gradle.kts has uncommitted changes. Commit and push or undo them first."
-    git -C "$SRC" worktree add --quiet --detach "$WORK/src" "$COMMIT" || fail "Couldn't check out main for the build."
-    cd "$WORK/src"
-    cp "$SRC/local.properties" local.properties 2>/dev/null || true
+    prepare_build_folder "$COMMIT"
+    cd "$BUILD"
 
     VERSION="$(sed -nE 's/^ *versionName *= *"([^"]+)".*/\1/p' app/build.gradle.kts | head -1)"
     CODE="$(sed -nE 's/^ *versionCode *= *([0-9]+).*/\1/p' app/build.gradle.kts | head -1)"
@@ -158,7 +156,7 @@ enum ReleaseFDroidPublisher {
     git diff --cached --check || fail "RELEASE_NOTES.md has trailing spaces or conflict markers."
 
     echo "STEP Building F-Droid APK"
-    ./gradlew --quiet --console=plain assembleFdroidRelease || fail "The F-Droid build failed."
+    ./gradlew --quiet --console=plain --build-cache assembleFdroidRelease || fail "The F-Droid build failed."
     OUT="app/build/outputs/apk/fdroid/release"
     [ -f "$OUT/app-fdroid-release.apk" ] || fail "The build didn't produce app-fdroid-release.apk."
     for FIELD in '"applicationId": "com.tk.quicksearch"' '"variantName": "fdroidRelease"' "\"versionCode\": $CODE" "\"versionName\": \"$VERSION\""; do

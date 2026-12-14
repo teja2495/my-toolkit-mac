@@ -243,6 +243,14 @@ final class AppBootstrapper: ObservableObject {
         }
     }
 
+    @Published var monitorAutoBrightnessEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(monitorAutoBrightnessEnabled, forKey: Self.monitorAutoBrightnessEnabledKey)
+            (liveFeatures["window-shortcuts"] as? WindowShortcutsFeature)?
+                .isMonitorAutoBrightnessEnabled = monitorAutoBrightnessEnabled
+        }
+    }
+
     @Published var phoneClipboardSyncEnabled: Bool {
         didSet {
             UserDefaults.standard.set(phoneClipboardSyncEnabled, forKey: Self.phoneClipboardSyncEnabledKey)
@@ -317,6 +325,7 @@ final class AppBootstrapper: ObservableObject {
     private static let vscodeFolderShortcutsKey = "vscodeFolderShortcuts"
     private static let accessibilityFeaturesMasterEnabledKey = "accessibilityFeaturesMasterEnabled"
     private static let phoneClipboardSyncEnabledKey = "phoneClipboardSyncEnabled"
+    private static let monitorAutoBrightnessEnabledKey = "monitorAutoBrightnessEnabled"
     private static let githubIssuesIncludeLabelsKey = "githubIssuesIncludeLabels"
     private static let githubIssuesExcludeLabelsKey = "githubIssuesExcludeLabels"
     private static let featureEnabledKeyPrefix = "featureEnabled."
@@ -346,6 +355,7 @@ final class AppBootstrapper: ObservableObject {
         vscodeFolderShortcuts = Self.loadVSCodeFolderShortcuts()
         accessibilityFeaturesMasterEnabled = UserDefaults.standard.object(forKey: Self.accessibilityFeaturesMasterEnabledKey) as? Bool ?? true
         phoneClipboardSyncEnabled = UserDefaults.standard.object(forKey: Self.phoneClipboardSyncEnabledKey) as? Bool ?? true
+        monitorAutoBrightnessEnabled = UserDefaults.standard.object(forKey: Self.monitorAutoBrightnessEnabledKey) as? Bool ?? true
         openLogiButtonActions = Self.loadOpenLogiActions(key: Self.openLogiButtonActionKey(for:))
         openLogiDoubleClickActions = Self.loadOpenLogiActions(key: Self.openLogiDoubleClickActionKey(for:))
         githubIssuesIncludeLabels = UserDefaults.standard.string(forKey: Self.githubIssuesIncludeLabelsKey) ?? ""
@@ -520,7 +530,9 @@ final class AppBootstrapper: ObservableObject {
                 guard let self else { return }
                 PhoneScreenshot.copyToPasteboard(bridge: self.phoneIntegrationController())
             })
-            ensureFeatureExists(WindowShortcutsFeature())
+            let windowShortcutsFeature = WindowShortcutsFeature()
+            windowShortcutsFeature.isMonitorAutoBrightnessEnabled = monitorAutoBrightnessEnabled
+            ensureFeatureExists(windowShortcutsFeature)
             ensureFeatureExists(DockQuitButtonFeature())
         } else {
             if let feature = liveFeatures.removeValue(forKey: "dock-window-hover") {

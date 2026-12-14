@@ -78,6 +78,15 @@ struct WindowShortcutsSettingsView: View {
                         ) {
                             ShortcutBadge(symbol: WindowShortcutsFeature.builtInBrightnessShortcutSymbol)
                         }
+                        SettingsCardDivider()
+                        SettingsRow(
+                            "Set monitor brightness on connect",
+                            description: "Sets it once from the room light each time a monitor is connected. Needs the lid open."
+                        ) {
+                            Toggle("", isOn: $bootstrapper.monitorAutoBrightnessEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
                     }
                 }
             }
