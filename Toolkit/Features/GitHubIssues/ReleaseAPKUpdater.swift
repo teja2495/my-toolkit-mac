@@ -2,14 +2,21 @@ import Foundation
 
 /// "Upload new APK" on a release: builds Quick Search's latest `main`, signs the APK with
 /// the release key, and replaces the release's APK, named like `quick-search-v5.4.apk`. Same steps as the
-/// `github-release` skill's update of an existing release, without touching version or tags. If
+/// `github-release` skill's update of an existing release, without touching the version name or tags.
+/// Optionally raises the version code by 1, pushed to main once the signed APK is ready. If
 /// main's `RELEASE_NOTES.md` differs from the release body, the body is replaced with it. At the
-/// end it closes the open `pending-release` issues, since the release now ships their fixes.
+/// end it optionally closes the open `pending-release` issues, since the release now ships their fixes.
 ///
 /// The build runs in a temporary git worktree of origin/main, so your quick-search checkout
 /// (and any uncommitted work in it) is left alone. The full log goes to
 /// ~/Library/Logs/Toolkit/release-apk-update.log.
 enum ReleaseAPKUpdater {
+    struct Options: Equatable {
+        var closePendingIssues = true
+        /// Off by default: the APK normally keeps the release's version code.
+        var bumpVersionCode = false
+    }
+
     /// The release page's jobs, to tell their messages apart.
     enum Job: String {
         case apk, aab, fdroid
@@ -43,12 +50,12 @@ enum ReleaseAPKUpdater {
     /// Runs the script for `tag` (e.g. "v5.2"), reporting each step on the main actor.
     /// Cancelling the calling task stops the run (see `stop(pid:)`).
     @MainActor
-    static func run(tag: String, report: @escaping @MainActor (Progress) -> Void) async {
+    static func run(tag: String, options: Options, report: @escaping @MainActor (Progress) -> Void) async {
         let outcome = await runScript(
             script,
-            arguments: ["release-apk-update", tag],
+            arguments: ["release-apk-update", tag, options.closePendingIssues ? "1" : "0", options.bumpVersionCode ? "1" : "0"],
             logURL: logURL,
-            finalStep: "Uploading APK",
+            finalStep: options.bumpVersionCode ? "Pushing version code" : "Uploading APK",
             report: report
         )
         switch outcome {
@@ -58,13 +65,21 @@ enum ReleaseAPKUpdater {
             let parts = done.split(separator: " ")
             let commit = parts.first.map(String.init) ?? done
             let closed = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
-            let issues = closed == 0 ? "no pending-release issues to close"
+            let issues = !options.closePendingIssues ? "pending-release issues left open"
+                : closed == 0 ? "no pending-release issues to close"
                 : "closed \(closed) pending-release issue\(closed == 1 ? "" : "s")"
             let assetID = parts.count > 2 ? Int(parts[2]).flatMap { $0 == 0 ? nil : $0 } : nil
             let notesUpdated = parts.count > 3 && parts[3] == "1"
             let notes = notesUpdated ? "release notes updated from main" : "release notes unchanged"
+            let versionCode: String
+            if options.bumpVersionCode, parts.count > 5 {
+                versionCode = "version code \(parts[4]) pushed to main"
+                    + (parts[5] == "1" ? "" : " (pull it into your local main)")
+            } else {
+                versionCode = "version code unchanged"
+            }
             report(.init(
-                status: "APK replaced with a build of main @ \(commit); \(notes); \(issues).",
+                status: "APK replaced with a build of main @ \(commit); \(versionCode); \(notes); \(issues).",
                 isRunning: false,
                 commit: commit,
                 assetID: assetID,
@@ -167,10 +182,13 @@ enum ReleaseAPKUpdater {
         kill(pid, SIGTERM)
     }
 
-    /// `$1` is the release tag. Lines starting with STEP / ERROR / DONE drive the UI.
+    /// `$1` is the release tag. `$2`: close the pending-release issues. `$3`: raise the version code. Lines starting with STEP / ERROR / DONE drive the UI.
     private static let script = #"""
     set -euo pipefail
     TAG="$1"
+    CLOSE_ISSUES="$2"
+    BUMP="$3"
+    GRADLE_FILE="app/build.gradle.kts"
     REPO="teja2495/quick-search"
     SRC="$HOME/Projects/quick-search"
     BUILT_NAME="app-standard-release.apk"
@@ -184,6 +202,8 @@ enum ReleaseAPKUpdater {
     fi
 
     fail() { echo "ERROR $1"; exit 1; }
+    version_code() { sed -nE 's/^ *versionCode *= *([0-9]+).*/\1/p' "$1/$GRADLE_FILE" | head -1; }
+    set_version_code() { sed -i '' -E "s/^( *versionCode *= *)[0-9]+/\1$2/" "$1/$GRADLE_FILE"; }
 
     [ -d "$SRC/.git" ] || fail "Quick Search isn't checked out at $SRC."
     KEYSTORE="$SRC/app/my-upload-key.keystore"
@@ -200,21 +220,32 @@ enum ReleaseAPKUpdater {
     WORK="$(mktemp -d "${TMPDIR:-/tmp}/qs-release-apk.XXXXXX")"
     cleanup() {
       git -C "$SRC" worktree remove --force "$WORK/src" >/dev/null 2>&1 || true
+      git -C "$SRC" worktree remove --force "$WORK/main" >/dev/null 2>&1 || true
       rm -rf "$WORK"
     }
     trap cleanup EXIT
     UPLOADING=0
-    # Stop: exit (running cleanup) unless the upload has started, which then runs to the end.
+    # Stop: exit (running cleanup) unless the version code push or upload has started, which then runs to the end.
     trap '[ "$UPLOADING" = 1 ] || exit 143' TERM
 
     echo "STEP Fetching main"
     git -C "$SRC" fetch --quiet origin main || fail "Couldn't fetch origin/main."
     git -C "$SRC" worktree add --quiet --detach "$WORK/src" origin/main || fail "Couldn't check out origin/main."
+    BUILT_FROM="$(git -C "$WORK/src" rev-parse HEAD)"
     COMMIT="$(git -C "$WORK/src" rev-parse --short HEAD)"
 
     VERSION="$(grep -E 'versionName *= *"' "$WORK/src/app/build.gradle.kts" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
     [ "v$VERSION" = "$TAG" ] || fail "main is at version $VERSION, not ${TAG#v}, so its build doesn't belong in $TAG."
     cp "$SRC/local.properties" "$WORK/src/local.properties" 2>/dev/null || true
+
+    CODE=0
+    if [ "$BUMP" = 1 ]; then
+      MAIN_CODE="$(version_code "$WORK/src")"
+      [ -n "$MAIN_CODE" ] || fail "Couldn't read the version code from $GRADLE_FILE."
+      CODE=$((MAIN_CODE + 1))
+      set_version_code "$WORK/src" "$CODE"
+      [ "$(version_code "$WORK/src")" = "$CODE" ] || fail "Couldn't update the version code."
+    fi
 
     echo "STEP Building APK"
     cd "$WORK/src"
@@ -235,8 +266,31 @@ enum ReleaseAPKUpdater {
     [ "$DIGEST" = "$RELEASE_DIGEST" ] || fail "The APK isn't signed with the release key, so it wasn't uploaded."
 
     UPLOADING=1
+    PUSHED=""
+    LOCAL_SYNCED=1
+    if [ "$BUMP" = 1 ]; then
+      # Before the upload, so a published APK never has a version code main doesn't know about.
+      echo "STEP Pushing version code"
+      git -C "$SRC" fetch --quiet origin main || fail "Couldn't fetch origin/main, so nothing was pushed or uploaded."
+      git -C "$SRC" worktree add --quiet --detach "$WORK/main" origin/main || fail "Couldn't check out the latest main."
+      [ "$(version_code "$WORK/main")" = "$MAIN_CODE" ] || fail "main's version code changed during the build. Upload the APK again."
+      PARENT="$(git -C "$WORK/main" rev-parse HEAD)"
+      set_version_code "$WORK/main" "$CODE"
+      git -C "$WORK/main" commit --quiet -m "Bump version code to $CODE" -- "$GRADLE_FILE" || fail "Couldn't commit the version code."
+      git -C "$WORK/main" push --quiet origin HEAD:main || fail "Couldn't push the version code to main, so the APK wasn't uploaded."
+      PUSHED=" Version code $CODE is already on main, so uncheck Update version code when you retry."
+      # The pushed commit is what was built, unless main got other commits during the build.
+      [ "$PARENT" != "$BUILT_FROM" ] || COMMIT="$(git -C "$WORK/main" rev-parse --short HEAD)"
+      # Bring the local main along; left alone if local changes are in the way.
+      if [ "$(git -C "$SRC" rev-parse --abbrev-ref HEAD)" = main ]; then
+        git -C "$SRC" merge --quiet --ff-only origin/main || LOCAL_SYNCED=0
+      else
+        git -C "$SRC" fetch --quiet origin main:main || LOCAL_SYNCED=0
+      fi
+    fi
+
     echo "STEP Uploading APK"
-    gh release upload "$TAG" "$APK" --repo "$REPO" --clobber || fail "Uploading to GitHub failed."
+    gh release upload "$TAG" "$APK" --repo "$REPO" --clobber || fail "Uploading to GitHub failed.$PUSHED"
 
     echo "STEP Verifying upload"
     mkdir -p "$WORK/check"
@@ -267,17 +321,19 @@ enum ReleaseAPKUpdater {
       fi
     fi
 
-    echo "STEP Closing issues"
-    ISSUES="$(gh issue list --repo "$REPO" --label pending-release --state open --limit 200 --json number --jq '.[].number')" \
-      || fail "The APK was uploaded, but listing the pending-release issues failed."
     CLOSED=0
-    for N in $ISSUES; do
-      gh issue close "$N" --repo "$REPO" --reason completed >/dev/null || fail "The APK was uploaded, but closing issue #$N failed."
-      CLOSED=$((CLOSED + 1))
-    done
+    if [ "$CLOSE_ISSUES" = 1 ]; then
+      echo "STEP Closing issues"
+      ISSUES="$(gh issue list --repo "$REPO" --label pending-release --state open --limit 200 --json number --jq '.[].number')" \
+        || fail "The APK was uploaded, but listing the pending-release issues failed."
+      for N in $ISSUES; do
+        gh issue close "$N" --repo "$REPO" --reason completed >/dev/null || fail "The APK was uploaded, but closing issue #$N failed."
+        CLOSED=$((CLOSED + 1))
+      done
+    fi
 
     ASSET_ID="$(gh api "repos/$REPO/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$APK_NAME\") | .id" 2>/dev/null || true)"
 
-    echo "DONE $COMMIT $CLOSED ${ASSET_ID:-0} $NOTES_UPDATED"
+    echo "DONE $COMMIT $CLOSED ${ASSET_ID:-0} $NOTES_UPDATED $CODE $LOCAL_SYNCED"
     """#
 }

@@ -879,13 +879,8 @@ private struct ReleaseDetail: View {
         )
         .background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: release.id) { editor = nil }
-        .confirmationDialog(
-            "Replace the APK in \(release.tagName)?",
-            isPresented: $confirmsUpdate
-        ) {
-            Button("Build and Replace") { model.updateReleaseAPK(release) }
-        } message: {
-            Text("Builds the latest Quick Search main, signs it with the release key, and replaces the release's APK on GitHub with quick-search-\(release.tagName).apk. If main's RELEASE_NOTES.md differs from the release notes, they're updated too. Version and tag stay as they are.")
+        .sheet(isPresented: $confirmsUpdate) {
+            UploadAPKSheet(tag: release.tagName) { model.updateReleaseAPK(release, options: $0) }
         }
         .sheet(item: $aabRequest) { request in
             GenerateAABSheet(request: request) { model.generateAAB($0) }
@@ -964,15 +959,14 @@ private struct GenerateAABSheet: View {
                 .font(.headline)
 
             if request.isOnFeatureBranch {
-                option(
-                    "Checkout to main",
+                ReleaseOptionToggle(
+                    title: "Checkout to main",
                     detail: "Quick Search is on \(request.branch == "HEAD" ? "a detached commit" : request.branch ?? ""). Uncheck to build that instead.",
                     isOn: $options.checkoutMain
                 )
             }
-            option(
-                "Update version code",
-                detail: "Increases it by 1, then commits and pushes the change to main.",
+            VersionCodeToggle(
+                usesCheckout: request.isOnFeatureBranch && !options.checkoutMain,
                 isOn: $options.bumpVersionCode
             )
 
@@ -995,9 +989,82 @@ private struct GenerateAABSheet: View {
         .padding(20)
         .frame(width: 380)
     }
+}
 
-    private func option(_ title: String, detail: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
+/// Asks what else to do before "Upload new APK" starts.
+private struct UploadAPKSheet: View {
+    let tag: String
+    let upload: (ReleaseAPKUpdater.Options) -> Void
+    @State private var options = ReleaseAPKUpdater.Options()
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Upload new APK to \(tag)")
+                .font(.headline)
+
+            ReleaseOptionToggle(
+                title: "Close pending-release issues",
+                detail: "Closes every open issue labeled pending-release once the APK is uploaded.",
+                isOn: $options.closePendingIssues
+            )
+            VersionCodeToggle(isOn: $options.bumpVersionCode)
+
+            Text("Builds the latest Quick Search main, signs it with the release key, and replaces the APK in \(tag) on GitHub. The release notes are updated too if main's RELEASE_NOTES.md differs.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Build and Replace") {
+                    dismiss()
+                    upload(options)
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+}
+
+/// "Update version code", with the current code, read from GitHub while the popup is open.
+private struct VersionCodeToggle: View {
+    /// Builds the commit checked out in quick-search instead of main.
+    var usesCheckout = false
+    @Binding var isOn: Bool
+    @State private var codes: ReleaseVersionCodes?
+    @State private var isLoading = true
+
+    var body: some View {
+        ReleaseOptionToggle(title: "Update version code", detail: detail, isOn: $isOn)
+            .task {
+                codes = await ReleaseVersionCodes.load()
+                isLoading = false
+            }
+    }
+
+    private var detail: String {
+        guard let codes, let current = usesCheckout ? codes.checkout : codes.main else {
+            return "Current version code: \(isLoading ? "checking…" : "couldn't be read").\n"
+                + "Increases it by 1, then commits and pushes the change to main."
+        }
+        // A branch can be behind main; the build continues from the higher code.
+        return "Current version code: \(String(current)).\n"
+            + "Changes it to \(String(max(current, codes.main) + 1)), then commits and pushes the change to main."
+    }
+}
+
+private struct ReleaseOptionToggle: View {
+    let title: String
+    let detail: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                 Text(detail)

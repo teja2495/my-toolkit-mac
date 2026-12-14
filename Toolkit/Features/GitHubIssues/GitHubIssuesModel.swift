@@ -257,14 +257,14 @@ final class GitHubIssuesModel: ObservableObject {
     }
 
     /// Builds the latest main, signs it with the release key and replaces the release's APK.
-    func updateReleaseAPK(_ release: GitHubRelease) {
+    func updateReleaseAPK(_ release: GitHubRelease, options: ReleaseAPKUpdater.Options) {
         guard !isBuildingRelease else { return }
         aabBuild = nil
         fdroidPublish = nil
         apkUpdates[release.id] = .init(status: "Starting", isRunning: true)
         apkUpdateTasks[release.id] = Task {
             defer { apkUpdateTasks[release.id] = nil }
-            await ReleaseAPKUpdater.run(tag: release.tagName) { [weak self] progress in
+            await ReleaseAPKUpdater.run(tag: release.tagName, options: options) { [weak self] progress in
                 self?.apkUpdates[release.id] = progress
             }
             if let progress = apkUpdates[release.id], let commit = progress.commit, let assetID = progress.assetID {
@@ -274,7 +274,7 @@ final class GitHubIssuesModel: ObservableObject {
                     forKey: Self.apkCommitsKey
                 )
             }
-            // The run also closes pending-release issues, so reload the issue list too.
+            // The run can also close pending-release issues, so reload the issue list too.
             guard apkUpdates[release.id]?.error == nil else { return }
             refreshCurrent()
         }
