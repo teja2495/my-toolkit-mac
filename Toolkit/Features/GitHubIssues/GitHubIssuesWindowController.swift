@@ -371,9 +371,53 @@ private struct IssuesWindowRoot: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 28, height: 21)
             }
+            if !RailApp.installed.isEmpty {
+                Divider()
+                    .frame(width: 32)
+                ForEach(RailApp.installed) { app in
+                    RailButton(isSelected: false, label: "Open \(app.name)") {
+                        app.open()
+                    } icon: {
+                        Image(nsImage: app.icon)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 36, height: 36)
+                    }
+                }
+            }
         }
         // Below the window's traffic-light buttons.
         .padding(.top, 52)
+    }
+}
+
+/// Another app the rail opens; ones that aren't installed are left out.
+private struct RailApp: Identifiable {
+    let id: String
+    let name: String
+    let icon: NSImage
+
+    static let installed: [RailApp] = [
+        RailApp(bundleIdentifier: "com.anthropic.claudefordesktop", name: "Claude"),
+        // Codex ships inside ChatGPT.app, whose own icon is ChatGPT's.
+        RailApp(bundleIdentifier: "com.openai.codex", name: "Codex", iconResource: "icon-codex-light.png")
+    ].compactMap { $0 }
+
+    private init?(bundleIdentifier: String, name: String, iconResource: String? = nil) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else { return nil }
+        id = bundleIdentifier
+        self.name = name
+        icon = iconResource
+            .flatMap { NSImage(contentsOf: url.appendingPathComponent("Contents/Resources/\($0)")) }
+            ?? NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    func open() {
+        // Looked up again, as an update may have moved the app since launch.
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in }
     }
 }
 
