@@ -471,6 +471,7 @@ private struct GmailThreadFeed: View {
             html: page.html,
             threadID: thread.id,
             openAttachment: openAttachment,
+            copyMessage: copyMessage,
             insets: NSEdgeInsets(
                 top: max(0, headerBottom - webFrame.minY),
                 left: 0,
@@ -513,6 +514,14 @@ private struct GmailThreadFeed: View {
 }
 
 extension GmailThreadFeed {
+    /// Copies a message's content as plain text. Returns whether there was a message to copy.
+    fileprivate func copyMessage(_ id: UInt64) -> Bool {
+        guard let message = thread.messages.first(where: { $0.id == id }) else { return false }
+        let text = GmailIssueDrafter.text(of: message).trimmingCharacters(in: .whitespacesAndNewlines)
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+
     /// Downloads (once) and opens the attachment a chip points to. Returns an error to show on it.
     fileprivate func openAttachment(_ url: URL) async -> String? {
         let ids = Array(url.pathComponents.dropFirst())
@@ -877,6 +886,7 @@ private struct GmailWebView: NSViewRepresentable {
     let html: String
     let threadID: UInt64
     let openAttachment: (URL) async -> String?
+    let copyMessage: (UInt64) -> Bool
     let insets: NSEdgeInsets
     let zoom: CGFloat
 
@@ -896,6 +906,7 @@ private struct GmailWebView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         let coordinator = context.coordinator
         coordinator.openAttachment = openAttachment
+        coordinator.copyMessage = copyMessage
         if webView.pageZoom != zoom { webView.pageZoom = zoom }
         if coordinator.topPadding != insets.top || coordinator.bottomPadding != insets.bottom || coordinator.zoom != zoom {
             coordinator.topPadding = insets.top
@@ -925,6 +936,17 @@ private struct GmailWebView: NSViewRepresentable {
         var scrollsToEnd = false
         var fadesIn = false
         var openAttachment: ((URL) async -> String?)?
+        var copyMessage: ((UInt64) -> Bool)?
+
+        /// Shows a checkmark on a message's copy button for a moment.
+        private func flashCopied(_ id: UInt64, in webView: WKWebView) {
+            let script = """
+            (() => { const a = document.getElementById('copy-\(id)'); if (!a) return;
+              a.classList.add('copied'); clearTimeout(a.copiedTimer);
+              a.copiedTimer = setTimeout(() => a.classList.remove('copied'), 1200); })();
+            """
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
+        }
 
         /// Marks an attachment chip as downloading (it pulses) or failed (with the reason on hover).
         private func setChip(_ id: String, loading: Bool, error: String? = nil, in webView: WKWebView) {
@@ -1007,6 +1029,14 @@ private struct GmailWebView: NSViewRepresentable {
                     guard let webView else { return }
                     self.setChip(chip, loading: false, error: error, in: webView)
                 }
+                return
+            }
+            // A message's copy button.
+            if let url = navigationAction.request.url, url.scheme == GmailHTML.copyScheme {
+                decisionHandler(.cancel)
+                guard navigationAction.targetFrame?.isMainFrame == true,
+                      let id = UInt64(url.lastPathComponent), copyMessage?(id) == true else { return }
+                flashCopied(id, in: webView)
                 return
             }
             // Links (in the page or inside an email) open in the browser.
@@ -1101,6 +1131,7 @@ enum GmailHTML {
           <summary>
             <span class="avatar" style="background:#\(color)">\(initial)</span>
             <span class="who"><b>\(name)</b></span>
+            <a class="copy" id="copy-\(message.id)" href="\(copyScheme)://message/\(message.id)" title="Copy email" aria-label="Copy email" draggable="false">\(copyIcon)\(checkIcon)</a>
             <span class="date">\(GmailMIME.escape(date))</span>
           </summary>
           <div class="content">\(content)\(attachments)</div>
@@ -1109,6 +1140,15 @@ enum GmailHTML {
     }
 
     static let attachmentScheme = "toolkit-attachment"
+    static let copyScheme = "toolkit-copy"
+
+    private static let copyIcon = """
+    <svg class="copy-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8.5" height="8.5" rx="1.75"/><path d="M10.5 5.5V3.75A1.75 1.75 0 0 0 8.75 2h-5A1.75 1.75 0 0 0 2 3.75v5a1.75 1.75 0 0 0 1.75 1.75H5.5"/></svg>
+    """
+
+    private static let checkIcon = """
+    <svg class="check-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 8.5l3.5 3.5L13 4.5"/></svg>
+    """
 
     /// A chip that downloads and opens the attachment when clicked.
     /// A plain document outline (page with a folded corner), drawn in the text color.
@@ -1139,6 +1179,12 @@ enum GmailHTML {
     .who { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .date { color: rgba(127,127,127,1); font-size: 12px; }
     .date { flex: none; }
+    .copy { flex: none; display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin: 0 -4px; border-radius: 7px; color: rgba(127,127,127,1); opacity: 0; transition: opacity .12s ease, background .1s ease; }
+    .post:hover .copy, .copy:focus-visible, .copy.copied { opacity: 1; }
+    .copy:hover { background: rgba(127,127,127,.18); color: inherit; }
+    .copy .check-icon, .copy.copied .copy-icon { display: none; }
+    .copy.copied .check-icon { display: block; }
+    .copy.copied { color: #3fb950; }
     .content { padding: 12px 14px 14px; }
     .plain { white-space: pre-wrap; word-wrap: break-word; line-height: 1.5; }
     a { color: #2f81f7; }

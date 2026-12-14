@@ -105,7 +105,7 @@ nonisolated struct GmailIssueDrafter {
     }
 
     /// The message as plain text: plain-text bodies are kept line for line.
-    private static func text(of message: GmailMessage) -> String {
+    static func text(of message: GmailMessage) -> String {
         guard message.isPlainText else { return GmailMIME.plainText(fromHTML: message.html) }
         var text = message.html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
         for (entity, value) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] {

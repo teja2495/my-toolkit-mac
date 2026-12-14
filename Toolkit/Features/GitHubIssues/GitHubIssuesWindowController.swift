@@ -1681,13 +1681,29 @@ private struct IssueStateRow: View {
     let detail: GitHubIssuesModel.Detail
     /// Lines the badge up with the title below it.
     let leading: CGFloat
+    /// The issue whose link was just copied, which shows a checkmark for a moment.
+    @State private var copiedIssueID: Int?
 
     var body: some View {
         HStack(spacing: 8) {
             IssueStateBadge(detail: detail)
-            Text("#\(detail.issue.number)")
-                .scaledFont(12, weight: .medium)
-                .foregroundStyle(.secondary)
+            Button(action: copyLink) {
+                Text("#\(detail.issue.number)")
+                    .scaledFont(12, weight: .medium)
+                    .foregroundStyle(.secondary)
+                    .opacity(isCopied ? 0 : 1)
+                    .overlay {
+                        if isCopied {
+                            Image(systemName: "checkmark")
+                                .scaledFont(11, weight: .bold)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Copy issue link")
+            .accessibilityLabel("Copy link to issue \(detail.issue.number)")
             Text("·")
                 .foregroundStyle(.tertiary)
             Text("\(detail.issue.user.login) opened \(GitHubIssueHTML.relative(detail.issue.createdAt))")
@@ -1696,6 +1712,19 @@ private struct IssueStateRow: View {
                 .lineLimit(1)
         }
         .padding(.leading, leading)
+        .task(id: copiedIssueID) {
+            guard copiedIssueID != nil else { return }
+            try? await Task.sleep(for: .seconds(1.2))
+            if !Task.isCancelled { copiedIssueID = nil }
+        }
+    }
+
+    private var isCopied: Bool { copiedIssueID == detail.issue.id }
+
+    private func copyLink() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(detail.issue.htmlURL.absoluteString, forType: .string)
+        copiedIssueID = detail.issue.id
     }
 }
 
