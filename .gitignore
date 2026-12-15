@@ -32,3 +32,6 @@ build/
 com_crashlytics_export_strings.csv
 crashlytics-build.properties
 fabric.properties
+
+# Local TCC permission dumps (contain signing identity)
+kTCC*.bin

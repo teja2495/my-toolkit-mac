@@ -256,7 +256,8 @@ final class GitHubIssuesModel: ObservableObject {
         fdroidPublishTask?.cancel()
     }
 
-    /// Builds the latest main, signs it with the release key and replaces the release's APK.
+    /// Builds the latest main, signs it with the release key and publishes it in a new release
+    /// (or replaces the release's APK, see `ReleaseAPKUpdater.Options`).
     func updateReleaseAPK(_ release: GitHubRelease, options: ReleaseAPKUpdater.Options) {
         guard !isBuildingRelease else { return }
         aabBuild = nil
@@ -267,7 +268,14 @@ final class GitHubIssuesModel: ObservableObject {
             await ReleaseAPKUpdater.run(tag: release.tagName, options: options) { [weak self] progress in
                 self?.apkUpdates[release.id] = progress
             }
-            if let progress = apkUpdates[release.id], let commit = progress.commit, let assetID = progress.assetID {
+            // A new release has a new ID; keep the result showing on it.
+            var key = release.id
+            if let progress = apkUpdates[release.id], let newID = progress.releaseID, newID != release.id {
+                apkUpdates[release.id] = nil
+                apkUpdates[newID] = progress
+                key = newID
+            }
+            if let progress = apkUpdates[key], let commit = progress.commit, let assetID = progress.assetID {
                 apkCommits[assetID] = commit
                 UserDefaults.standard.set(
                     Dictionary(uniqueKeysWithValues: apkCommits.map { (String($0.key), $0.value) }),
@@ -275,7 +283,7 @@ final class GitHubIssuesModel: ObservableObject {
                 )
             }
             // The run can also close pending-release issues, so reload the issue list too.
-            guard apkUpdates[release.id]?.error == nil else { return }
+            guard apkUpdates[key]?.error == nil else { return }
             refreshCurrent()
         }
     }

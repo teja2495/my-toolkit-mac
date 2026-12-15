@@ -1,11 +1,15 @@
 import Foundation
 
-/// "Upload new APK" on a release: builds Quick Search's latest `main`, signs the APK with
-/// the release key, and replaces the release's APK, named like `quick-search-v5.4.apk`. Same steps as the
-/// `github-release` skill's update of an existing release, without touching the version name or tags.
-/// Optionally raises the version code by 1, pushed to main once the signed APK is ready. If
-/// main's `RELEASE_NOTES.md` differs from the release body, the body is replaced with it. At the
-/// end it optionally closes the open `pending-release` issues, since the release now ships their fixes.
+/// "Upload new APK" on a release: builds Quick Search's latest `main` and signs the APK with the
+/// release key, named like `quick-search-v5.5-112.apk`. Same steps as the `github-release` skill's
+/// update of an existing release.
+///
+/// With "Publish a new release" (the default) it raises the version code by 1, pushed to main once
+/// the signed APK is ready, publishes a new release tagged `v<versionName>-<versionCode>` with the
+/// same title and the APK, then deletes the old release and its tag. Otherwise it replaces the APK
+/// in the same release and leaves the version code alone. Either way the notes are main's
+/// `RELEASE_NOTES.md` (the old body if that file is empty). At the end it optionally closes the
+/// open `pending-release` issues, since the release now ships their fixes.
 ///
 /// The build runs in a separate git worktree of origin/main (see `ReleaseBuildFolder`), so your
 /// quick-search checkout (and any uncommitted work in it) is left alone. The full log goes to
@@ -13,7 +17,7 @@ import Foundation
 enum ReleaseAPKUpdater {
     struct Options: Equatable {
         var closePendingIssues = true
-        var bumpVersionCode = false
+        var publishNewRelease = true
     }
 
     /// The release page's jobs, to tell their messages apart.
@@ -34,6 +38,8 @@ enum ReleaseAPKUpdater {
         var assetID: Int?
         /// On success: the release body was replaced with main's RELEASE_NOTES.md.
         var notesUpdated = false
+        /// On success: the release the APK is in, which is a new one with "Publish a new release".
+        var releaseID: Int?
     }
 
     static let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -46,15 +52,15 @@ enum ReleaseAPKUpdater {
         case failed(String)
     }
 
-    /// Runs the script for `tag` (e.g. "v5.2"), reporting each step on the main actor.
+    /// Runs the script for `tag` (e.g. "v5.5-112"), reporting each step on the main actor.
     /// Cancelling the calling task stops the run (see `stop(pid:)`).
     @MainActor
     static func run(tag: String, options: Options, report: @escaping @MainActor (Progress) -> Void) async {
         let outcome = await runScript(
             script,
-            arguments: ["release-apk-update", tag, options.closePendingIssues ? "1" : "0", options.bumpVersionCode ? "1" : "0"],
+            arguments: ["release-apk-update", tag, options.closePendingIssues ? "1" : "0", options.publishNewRelease ? "1" : "0"],
             logURL: logURL,
-            finalStep: options.bumpVersionCode ? "Pushing version code" : "Uploading APK",
+            finalStep: options.publishNewRelease ? "Pushing version code" : "Uploading APK",
             report: report
         )
         switch outcome {
@@ -70,19 +76,22 @@ enum ReleaseAPKUpdater {
             let assetID = parts.count > 2 ? Int(parts[2]).flatMap { $0 == 0 ? nil : $0 } : nil
             let notesUpdated = parts.count > 3 && parts[3] == "1"
             let notes = notesUpdated ? "release notes updated from main" : "release notes unchanged"
-            let versionCode: String
-            if options.bumpVersionCode, parts.count > 5 {
-                versionCode = "version code \(parts[4]) pushed to main"
-                    + (parts[5] == "1" ? "" : " (pull it into your local main)")
+            let releaseID = parts.count > 6 ? Int(parts[6]).flatMap { $0 == 0 ? nil : $0 } : nil
+            let status: String
+            if options.publishNewRelease, parts.count > 7 {
+                let pull = parts[5] == "1" ? "" : " (pull it into your local main)"
+                status = "Published \(parts[7]) with a build of main @ \(commit) and deleted \(tag); "
+                    + "version code \(parts[4]) pushed to main\(pull); \(notes); \(issues)."
             } else {
-                versionCode = "version code unchanged"
+                status = "APK replaced with a build of main @ \(commit); version code unchanged; \(notes); \(issues)."
             }
             report(.init(
-                status: "APK replaced with a build of main @ \(commit); \(versionCode); \(notes); \(issues).",
+                status: status,
                 isRunning: false,
                 commit: commit,
                 assetID: assetID,
-                notesUpdated: notesUpdated
+                notesUpdated: notesUpdated,
+                releaseID: releaseID
             ))
         case .failed(let message):
             report(.init(status: "", isRunning: false, error: message))
@@ -181,17 +190,17 @@ enum ReleaseAPKUpdater {
         kill(pid, SIGTERM)
     }
 
-    /// `$1` is the release tag. `$2`: close the pending-release issues. `$3`: raise the version code. Lines starting with STEP / ERROR / DONE drive the UI.
+    /// `$1` is the release tag. `$2`: close the pending-release issues. `$3`: raise the version code and
+    /// publish a new release in place of `$1` (else replace the APK in `$1`). Lines starting with STEP / ERROR / DONE drive the UI.
     private static let script = ReleaseBuildFolder.functions + #"""
     set -euo pipefail
     TAG="$1"
     CLOSE_ISSUES="$2"
-    BUMP="$3"
+    NEW_RELEASE="$3"
     GRADLE_FILE="app/build.gradle.kts"
     REPO="teja2495/quick-search"
     SRC="$HOME/Projects/quick-search"
     BUILT_NAME="app-standard-release.apk"
-    APK_NAME="quick-search-$TAG.apk"
     RELEASE_DIGEST="2149d96b24b9f51467893c9bbc859d6c1833607e0a326e431af8e023ae075b8a"
     export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
     if [ -z "${JAVA_HOME:-}" ]; then
@@ -233,16 +242,23 @@ enum ReleaseAPKUpdater {
     COMMIT="$(git -C "$BUILD" rev-parse --short HEAD)"
 
     VERSION="$(grep -E 'versionName *= *"' "$BUILD/app/build.gradle.kts" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
-    [ "v$VERSION" = "$TAG" ] || fail "main is at version $VERSION, not ${TAG#v}, so its build doesn't belong in $TAG."
+    # Tags are v<versionName>-<versionCode>; older ones are plain v<versionName>.
+    TAG_VERSION="${TAG#v}"
+    TAG_VERSION="${TAG_VERSION%%-*}"
+    [ "$VERSION" = "$TAG_VERSION" ] || fail "main is at version $VERSION, not $TAG_VERSION, so its build doesn't belong in $TAG."
 
-    CODE=0
-    if [ "$BUMP" = 1 ]; then
-      MAIN_CODE="$(version_code "$BUILD")"
-      [ -n "$MAIN_CODE" ] || fail "Couldn't read the version code from $GRADLE_FILE."
+    MAIN_CODE="$(version_code "$BUILD")"
+    [ -n "$MAIN_CODE" ] || fail "Couldn't read the version code from $GRADLE_FILE."
+    CODE="$MAIN_CODE"
+    NEW_TAG=""
+    if [ "$NEW_RELEASE" = 1 ]; then
       CODE=$((MAIN_CODE + 1))
+      NEW_TAG="v$VERSION-$CODE"
+      [ -z "$(git -C "$SRC" ls-remote --tags origin "refs/tags/$NEW_TAG")" ] || fail "The tag $NEW_TAG is already on GitHub."
       set_version_code "$BUILD" "$CODE"
       [ "$(version_code "$BUILD")" = "$CODE" ] || fail "Couldn't update the version code."
     fi
+    APK_NAME="quick-search-v$VERSION-$CODE.apk"
 
     echo "STEP Building APK"
     cd "$BUILD"
@@ -265,7 +281,7 @@ enum ReleaseAPKUpdater {
     UPLOADING=1
     PUSHED=""
     LOCAL_SYNCED=1
-    if [ "$BUMP" = 1 ]; then
+    if [ "$NEW_RELEASE" = 1 ]; then
       # Before the upload, so a published APK never has a version code main doesn't know about.
       echo "STEP Pushing version code"
       git -C "$SRC" fetch --quiet origin main || fail "Couldn't fetch origin/main, so nothing was pushed or uploaded."
@@ -275,7 +291,8 @@ enum ReleaseAPKUpdater {
       set_version_code "$WORK/main" "$CODE"
       git -C "$WORK/main" commit --quiet -m "Bump version code to $CODE" -- "$GRADLE_FILE" || fail "Couldn't commit the version code."
       git -C "$WORK/main" push --quiet origin HEAD:main || fail "Couldn't push the version code to main, so the APK wasn't uploaded."
-      PUSHED=" Version code $CODE is already on main, so uncheck Update version code when you retry."
+      PUSHED=" Version code $CODE is already on main; $TAG is unchanged."
+      TARGET="$(git -C "$WORK/main" rev-parse HEAD)"
       # The pushed commit is what was built, unless main got other commits during the build.
       [ "$PARENT" != "$BUILT_FROM" ] || COMMIT="$(git -C "$WORK/main" rev-parse --short HEAD)"
       # Bring the local main along; left alone if local changes are in the way.
@@ -286,35 +303,62 @@ enum ReleaseAPKUpdater {
       fi
     fi
 
-    echo "STEP Uploading APK"
-    gh release upload "$TAG" "$APK" --repo "$REPO" --clobber || fail "Uploading to GitHub failed.$PUSHED"
+    # The APK ships main's RELEASE_NOTES.md, so the release body should match it.
+    INFO="$(gh release view "$TAG" --repo "$REPO" --json name,body)" || fail "Couldn't read $TAG on GitHub.$PUSHED"
+    BODY="$(printf '%s' "$INFO" | jq -r '.body // ""')"
+    NOTES="$BUILD/app/src/main/assets/RELEASE_NOTES.md"
+    if [ ! -s "$NOTES" ]; then
+      NOTES="$WORK/old-notes.md"
+      printf '%s\n' "$BODY" > "$NOTES"
+    fi
+    NOTES_UPDATED=0
+    [ "$(tr -d '[:space:]' < "$NOTES")" = "$(printf '%s' "$BODY" | tr -d '[:space:]')" ] || NOTES_UPDATED=1
+
+    if [ "$NEW_RELEASE" = 1 ]; then
+      TITLE="$(printf '%s' "$INFO" | jq -r '.name // ""')"
+      [ -n "$TITLE" ] || TITLE="$NEW_TAG"
+      # The new release goes up before the old one is deleted, so there's always a latest release.
+      echo "STEP Publishing $NEW_TAG"
+      gh release create "$NEW_TAG" "$APK" --repo "$REPO" --title "$TITLE" --notes-file "$NOTES" \
+        --target "$TARGET" --latest >/dev/null || fail "Publishing $NEW_TAG failed.$PUSHED"
+      RELEASE_TAG="$NEW_TAG"
+    else
+      echo "STEP Uploading APK"
+      gh release upload "$TAG" "$APK" --repo "$REPO" --clobber || fail "Uploading to GitHub failed."
+      RELEASE_TAG="$TAG"
+    fi
 
     echo "STEP Verifying upload"
     mkdir -p "$WORK/check"
-    gh release download "$TAG" --repo "$REPO" -p "$APK_NAME" -D "$WORK/check" || fail "Couldn't download the uploaded APK to check it."
+    gh release download "$RELEASE_TAG" --repo "$REPO" -p "$APK_NAME" -D "$WORK/check" || fail "Couldn't download the uploaded APK to check it."
     UPLOADED="$("$BT/apksigner" verify --print-certs "$WORK/check/$APK_NAME" | grep 'certificate SHA-256 digest' | head -1 | awk '{print $NF}')"
-    [ "$UPLOADED" = "$RELEASE_DIGEST" ] || fail "The uploaded APK isn't release-signed. Check $TAG on GitHub."
+    [ "$UPLOADED" = "$RELEASE_DIGEST" ] || fail "The uploaded APK isn't release-signed. Check $RELEASE_TAG on GitHub."
 
-    # --clobber only replaces a same-named file, so remove an APK uploaded under Gradle's name.
-    ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')" \
-      || fail "The APK was uploaded, but listing the release's files failed."
-    if printf '%s\n' "$ASSETS" | grep -qxF "$BUILT_NAME"; then
-      gh release delete-asset "$TAG" "$BUILT_NAME" --repo "$REPO" --yes \
-        || fail "The APK was uploaded, but removing the old $BUILT_NAME failed."
-    fi
-
-    # The APK ships main's RELEASE_NOTES.md, so the release body should match it.
-    echo "STEP Checking release notes"
-    NOTES="$BUILD/app/src/main/assets/RELEASE_NOTES.md"
-    NOTES_UPDATED=0
-    if [ -s "$NOTES" ]; then
-      BODY="$(gh release view "$TAG" --repo "$REPO" --json body --jq '.body')" \
-        || fail "The APK was uploaded, but reading the release notes on GitHub failed."
-      if [ "$(tr -d '[:space:]' < "$NOTES")" != "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+    if [ "$NEW_RELEASE" = 1 ]; then
+      echo "STEP Deleting $TAG"
+      gh release delete "$TAG" --repo "$REPO" --cleanup-tag --yes \
+        || fail "$NEW_TAG was published, but deleting the old release $TAG failed."
+      # --cleanup-tag can leave the tag behind on some gh versions.
+      if [ -n "$(git -C "$SRC" ls-remote --tags origin "refs/tags/$TAG")" ]; then
+        git -C "$SRC" push --quiet origin ":refs/tags/$TAG" || fail "$NEW_TAG was published, but deleting the tag $TAG failed."
+      fi
+      git -C "$SRC" tag -d "$TAG" >/dev/null 2>&1 || true
+    else
+      # --clobber only replaces a same-named file, so remove APKs uploaded under other names.
+      ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')" \
+        || fail "The APK was uploaded, but listing the release's files failed."
+      for OLD in $ASSETS; do
+        case "$OLD" in
+          "$APK_NAME") ;;
+          "$BUILT_NAME"|quick-search-*.apk)
+            gh release delete-asset "$TAG" "$OLD" --repo "$REPO" --yes \
+              || fail "The APK was uploaded, but removing the old $OLD failed." ;;
+        esac
+      done
+      if [ "$NOTES_UPDATED" = 1 ]; then
         echo "STEP Updating release notes"
         gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES" >/dev/null \
           || fail "The APK was uploaded, but updating the release notes failed."
-        NOTES_UPDATED=1
       fi
     fi
 
@@ -329,8 +373,10 @@ enum ReleaseAPKUpdater {
       done
     fi
 
-    ASSET_ID="$(gh api "repos/$REPO/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$APK_NAME\") | .id" 2>/dev/null || true)"
+    RELEASE="$(gh api "repos/$REPO/releases/tags/$RELEASE_TAG" 2>/dev/null || true)"
+    ASSET_ID="$(printf '%s' "$RELEASE" | jq -r ".assets[]? | select(.name == \"$APK_NAME\") | .id" 2>/dev/null || true)"
+    RELEASE_ID="$(printf '%s' "$RELEASE" | jq -r '.id // 0' 2>/dev/null || true)"
 
-    echo "DONE $COMMIT $CLOSED ${ASSET_ID:-0} $NOTES_UPDATED $CODE $LOCAL_SYNCED"
+    echo "DONE $COMMIT $CLOSED ${ASSET_ID:-0} $NOTES_UPDATED $CODE $LOCAL_SYNCED ${RELEASE_ID:-0} ${NEW_TAG:-$TAG}"
     """#
 }

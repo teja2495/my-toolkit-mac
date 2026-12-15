@@ -996,6 +996,8 @@ private struct UploadAPKSheet: View {
     let tag: String
     let upload: (ReleaseAPKUpdater.Options) -> Void
     @State private var options = ReleaseAPKUpdater.Options()
+    @State private var codes: ReleaseVersionCodes?
+    @State private var isLoading = true
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1004,13 +1006,17 @@ private struct UploadAPKSheet: View {
                 .font(.headline)
 
             ReleaseOptionToggle(
+                title: "Publish a new release",
+                detail: publishDetail,
+                isOn: $options.publishNewRelease
+            )
+            ReleaseOptionToggle(
                 title: "Close pending-release issues",
                 detail: "Closes every open issue labeled pending-release once the APK is uploaded.",
                 isOn: $options.closePendingIssues
             )
-            VersionCodeToggle(isOn: $options.bumpVersionCode)
 
-            Text("Builds the latest Quick Search main, signs it with the release key, and replaces the APK in \(tag) on GitHub. The release notes are updated too if main's RELEASE_NOTES.md differs.")
+            Text(summary)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1019,7 +1025,7 @@ private struct UploadAPKSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Build and Replace") {
+                Button(options.publishNewRelease ? "Build and Publish" : "Build and Replace") {
                     dismiss()
                     upload(options)
                 }
@@ -1028,6 +1034,30 @@ private struct UploadAPKSheet: View {
         }
         .padding(20)
         .frame(width: 380)
+        .task {
+            codes = await ReleaseVersionCodes.load()
+            isLoading = false
+        }
+    }
+
+    /// "v5.5" from "v5.5-112" (or an older plain "v5.5").
+    private var versionTag: String {
+        String(tag.split(separator: "-", maxSplits: 1).first ?? Substring(tag))
+    }
+
+    private var publishDetail: String {
+        guard let current = codes?.main else {
+            return "Version code: \(isLoading ? "checking…" : "couldn't be read"). "
+                + "Raises it by 1 and pushes it to main, publishes \(versionTag)-<code> with the same title, then deletes \(tag) and its tag."
+        }
+        return "Raises the version code from \(String(current)) to \(String(current + 1)) and pushes it to main, "
+            + "publishes \(versionTag)-\(String(current + 1)) with the same title, then deletes \(tag) and its tag."
+    }
+
+    private var summary: String {
+        options.publishNewRelease
+            ? "Builds the latest Quick Search main and signs it with the release key. The new release's notes are main's RELEASE_NOTES.md."
+            : "Builds the latest Quick Search main, signs it with the release key, and replaces the APK in \(tag) on GitHub, keeping the version code. The release notes are updated too if main's RELEASE_NOTES.md differs."
     }
 }
 
