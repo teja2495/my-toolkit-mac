@@ -33,6 +33,10 @@ struct MiscellaneousSettingsView: View {
         bootstrapper.availableFeatures.first(where: { $0.id == "dock-quit-button" })
     }
 
+    private var stayAwakeLidClosedFeature: FeatureDescriptor? {
+        bootstrapper.availableFeatures.first(where: { $0.id == "stay-awake-lid-closed" })
+    }
+
     var body: some View {
         SettingsPage(
             title: "Miscellaneous",
@@ -232,6 +236,29 @@ struct MiscellaneousSettingsView: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .disabled(!bootstrapper.accessibilityPermissionManager.isTrusted)
+                        }
+                    }
+
+                    if dockQuitButtonFeature != nil, stayAwakeLidClosedFeature != nil {
+                        SettingsCardDivider()
+                    }
+
+                    if let stayAwakeLidClosedFeature {
+                        SettingsRow(
+                            stayAwakeLidClosedFeature.title,
+                            description: stayAwakeLidClosedFeature.summary
+                        ) {
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { stayAwakeLidClosedFeature.isEnabled },
+                                    set: { _ in
+                                        bootstrapper.toggleFeature(id: stayAwakeLidClosedFeature.id)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
                         }
                     }
                 }

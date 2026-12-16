@@ -10,7 +10,8 @@ struct SettingsSidebar: View {
         "media-controls",
         "pure-paste",
         "block-music-autolaunch",
-        "dock-quit-button"
+        "dock-quit-button",
+        "stay-awake-lid-closed"
     ]
 
     private var sidebarFeatures: [FeatureDescriptor] {

@@ -36,6 +36,20 @@ nonisolated struct GmailMessage: Identifiable, Hashable, Sendable, Codable {
 
     /// A Gmail emoji reaction ("… reacted via Gmail"), which links to Gmail's reaction campaign.
     var isReaction: Bool { html.contains("utm_campaign=emojireactionemail") }
+
+    /// A reaction's emoji: the first emoji in the email.
+    var reactionEmoji: String? {
+        html.first { character in
+            let scalars = character.unicodeScalars
+            return scalars.contains { $0.properties.isEmojiPresentation }
+                || (scalars.count > 1 && scalars.first?.properties.isEmoji == true)
+        }.map(String.init)
+    }
+
+    /// The Message-IDs this one replies to, nearest last.
+    var referencedIDs: [String] {
+        (references ?? "").matches(of: /<[^>]+>/).map { $0.output.lowercased() }
+    }
 }
 
 nonisolated struct GmailThread: Sendable, Codable {

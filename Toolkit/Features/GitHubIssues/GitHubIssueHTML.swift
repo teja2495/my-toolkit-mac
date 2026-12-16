@@ -227,7 +227,7 @@ enum GitHubIssueHTML {
             <div class="chips">\(badges)</div>
             <div class="muted byline">\(byline.joined(separator: " · "))</div>
           </header>
-          <article class="post notes">\(notesActions)<div class="markdown">\(notes)</div></article>
+          <article class="post notes">\(notesActions)<div class="markdown">\(notes)</div>\(reactions(release.reactions))</article>
           <article class="post">
             <div class="section-title"><span>Assets</span>\(updateControls)</div>
             \(updateStatus)
@@ -237,6 +237,14 @@ enum GitHubIssueHTML {
         </body>
         </html>
         """
+    }
+
+    /// The release's emoji reactions, each with its count, under the notes.
+    private static func reactions(_ reactions: GitHubRelease.Reactions?) -> String {
+        let counts = reactions?.counts ?? []
+        guard !counts.isEmpty else { return "" }
+        let pills = counts.map { "<span class=\"reaction\"><span class=\"emoji\">\($0.emoji)</span>\($0.count)</span>" }
+        return "<div class=\"reactions\">\(pills.joined())</div>"
     }
 
     /// A running job's current step, with Stop while it can still be stopped.
@@ -358,11 +366,51 @@ enum GitHubIssueHTML {
             ]
             index += 1
             let href = escape(components.url?.absoluteString ?? "")
-            return "<a class=\"image-link\" href=\"\(href)\">\(match.output.1)</a>"
+            return "<span class=\"media\"><a class=\"image-link\" href=\"\(href)\">\(match.output.1)</a>\(mediaTools(kind: "image", src: src))</span>"
+        }
+        let videos = showVideosOpen(linked).replacing(video) { (match: Regex<Substring>.Match) -> String in
+            let tag = String(match.output)
+            guard let src = tag.firstMatch(of: /\bsrc="([^"]+)"/).map({ String($0.output.1) }) else { return tag }
+            let source = src.replacingOccurrences(of: "&amp;", with: "&")
+            return "<span class=\"media\">\(tag)\(mediaTools(kind: "video", src: source))</span>"
         }
         // After the links are made, which need the original sources.
-        return GitHubIssueImageCache.rewriteImageSources(in: showVideosOpen(linked))
+        return GitHubIssueImageCache.rewriteImageSources(in: videos)
     }
+
+    private static let video = /(?is)<video\b.*?<\/video>/
+
+    /// The scheme of the Copy and Download buttons over each image and video, which the web view
+    /// handles itself: `toolkit-media://copy?kind=image&src=…`.
+    static let mediaScheme = "toolkit-media"
+
+    /// Copy and Download, over an image or video's top-right corner while the pointer is on it.
+    private static func mediaTools(kind: String, src: String) -> String {
+        func button(_ action: String, title: String, icon: String) -> String {
+            var components = URLComponents()
+            components.scheme = mediaScheme
+            components.host = action
+            components.queryItems = [URLQueryItem(name: "kind", value: kind), URLQueryItem(name: "src", value: src)]
+            let href = escape(components.url?.absoluteString ?? "")
+            return "<a class=\"media-button\" href=\"\(href)\" title=\"\(title)\" draggable=\"false\">\(icon)\(checkIcon)</a>"
+        }
+        return "<span class=\"media-tools\">"
+            + button("copy", title: "Copy to Clipboard", icon: copyIcon)
+            + button("download", title: "Download to Desktop", icon: downloadIcon)
+            + "</span>"
+    }
+
+    private static let copyIcon = """
+    <svg class="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"><rect x="5.5" y="5.5" width="8.5" height="8.5" rx="1.75"/><path d="M10.5 5.5V3.75A1.75 1.75 0 0 0 8.75 2h-5A1.75 1.75 0 0 0 2 3.75v5a1.75 1.75 0 0 0 1.75 1.75H5.5"/></svg>
+    """
+
+    private static let downloadIcon = """
+    <svg class="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M8 2v8.5M4.5 7 8 10.5 11.5 7M2.75 13.5h10.5"/></svg>
+    """
+
+    private static let checkIcon = """
+    <svg class="check" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"><path d="M3 8.5l3.5 3.5L13 4.5"/></svg>
+    """
 
     /// GitHub puts each uploaded video in a fold titled with its file name; show just the video.
     private static func showVideosOpen(_ html: String) -> String {
@@ -467,6 +515,21 @@ enum GitHubIssueHTML {
     }
     .markdown a:has(> img) { display: inline-block; margin: 0 6px 6px 0; cursor: zoom-in; }
     .markdown a:has(> img):hover img { opacity: 0.85; }
+    .media { position: relative; display: inline-block; vertical-align: top; margin: 0 6px 6px 0; }
+    .media > a:has(> img) { margin: 0; display: block; }
+    .media > video { display: block; }
+    .media-tools { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; opacity: 0; transition: opacity 0.12s; }
+    .media:hover .media-tools, .media-tools:has(.done) { opacity: 1; }
+    .media-button {
+      display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px;
+      color: #fff; background: rgba(0,0,0,0.55); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+    }
+    .media-button:hover { background: rgba(0,0,0,0.75); text-decoration: none; }
+    .media-button .check, .media-button.done .icon { display: none; }
+    .media-button.done .check { display: block; }
+    .media-button.done { color: #3fb950; }
+    .media-button.busy { opacity: 0.6; pointer-events: none; }
+    .media-button.failed { color: #ff6961; }
     .actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
     .post:hover .actions { opacity: 1; }
     /* Posts ease in when an issue opens; edits on the same page (body.settled) don't replay it. */
@@ -518,6 +581,9 @@ enum GitHubIssueHTML {
     .asset { display: grid; grid-template-columns: 18px 1fr auto auto auto; gap: 14px; align-items: center; padding: 8px 6px; border-top: 1px solid var(--border); color: var(--fg); text-decoration: none; border-radius: 6px; }
     .asset:first-child { border-top: none; }
     .post.notes { position: relative; }
+    .reactions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+    .reaction { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--muted); padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--code); }
+    .reaction .emoji { font-size: 14px; line-height: 1; }
     .actions.corner { position: absolute; top: 8px; right: 8px; }
     /* Fixed width so the button doesn't jump as its label changes to each step. */
     .update-button { box-sizing: border-box; width: 150px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; overflow: hidden; font-size: 11px; font-weight: 500; padding: 3px 10px; border-radius: 7px; border: 1px solid rgba(10,132,255,0.3); background: rgba(10,132,255,0.1); color: #4da3ff; text-decoration: none; }

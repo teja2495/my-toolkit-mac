@@ -92,6 +92,14 @@ final class AppBootstrapper: ObservableObject {
             systemImage: "xmark.circle"
         ),
         FeatureDescriptor(
+            id: "stay-awake-lid-closed",
+            title: "Stay Awake With Lid Closed",
+            summary: "While plugged in, keeps the Mac running with the lid closed so remote sessions stay reachable. Sleep works normally on battery. Asks for your admin password once.",
+            requiresAccessibilityAccess: false,
+            isEnabled: true,
+            systemImage: "laptopcomputer"
+        ),
+        FeatureDescriptor(
             id: "phone-integration",
             title: "Phone",
             summary: "Pairs with Android phones over the local network for secure Toolkit integration.",
@@ -501,6 +509,7 @@ final class AppBootstrapper: ObservableObject {
         ensureFeatureExists(MiscellaneousFeature())
         ensureFeatureExists(PurePasteFeature())
         ensureFeatureExists(BlockMusicAutoLaunchFeature())
+        ensureFeatureExists(StayAwakeLidClosedFeature())
         ensureFeatureExists(ClipboardHistoryFeature())
         ensureFeatureExists(ScreenCaptureFeature())
         ensureFeatureExists(GitHubIssuesFeature())

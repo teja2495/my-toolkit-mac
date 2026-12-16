@@ -568,10 +568,21 @@ extension GmailModel {
 }
 
 /// A picture from an email, shown over the conversation. Click outside it or press Escape to close.
-/// Its right-click menu comes from the window controller.
+/// Hovering it shows Copy and Download; its right-click menu comes from the window controller.
 private struct GmailImagePreview: View {
     let item: GmailModel.PreviewImage
     let close: () -> Void
+    /// The pointer is on the picture, which shows Copy and Download in its corner.
+    @State private var isHovered = false
+
+    private func copy() async -> Bool {
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.writeObjects([item.image])
+    }
+
+    private func download() async -> Bool {
+        (try? GmailModel.copyToDesktop(item.file)) != nil
+    }
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -584,10 +595,16 @@ private struct GmailImagePreview: View {
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(maxWidth: item.image.size.width, maxHeight: item.image.size.height)
+                .overlay(alignment: .topTrailing) {
+                    MediaHoverButtons(copy: copy, download: download)
+                        .padding(10)
+                        .opacity(isHovered ? 1 : 0)
+                        .animation(.easeOut(duration: 0.12), value: isHovered)
+                }
+                .onHover { isHovered = $0 }
                 .shadow(radius: 18)
                 .padding(48)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
 
             Button(action: close) {
                 Image(systemName: "xmark")
@@ -1097,9 +1114,15 @@ private struct GmailWebView: NSViewRepresentable {
 // MARK: - HTML
 
 enum GmailHTML {
-    static func page(for thread: GmailThread) -> String {
+    /// `myAddress` is the signed-in account: its messages show as your own, to the right.
+    static func page(for thread: GmailThread, myAddress: String = "") -> String {
         // Every message starts open; click a header to fold one.
-        let posts = thread.messages.filter { !$0.isReaction }.map { post($0, isOpen: true) }.joined(separator: "\n")
+        let shown = thread.messages.filter { !$0.isReaction }
+        let reactions = reactions(in: thread.messages, shown: shown)
+        let me = myAddress.lowercased()
+        let posts = shown.map {
+            post($0, isOpen: true, isMine: !me.isEmpty && $0.from.email.lowercased() == me, reactions: reactions[$0.id] ?? [])
+        }.joined(separator: "\n")
         return """
         <!DOCTYPE html>
         <html><head><meta charset="utf-8">
@@ -1110,7 +1133,48 @@ enum GmailHTML {
         """
     }
 
-    private static func post(_ message: GmailMessage, isOpen: Bool) -> String {
+    /// Each reaction email, as (emoji, who) on the message it reacts to: the one it replies to,
+    /// or else the latest message before it.
+    private static func reactions(in messages: [GmailMessage], shown: [GmailMessage]) -> [UInt64: [(emoji: String, who: String)]] {
+        var byMessageID: [String: UInt64] = [:]
+        for message in shown {
+            if let id = message.messageID?.trimmingCharacters(in: .whitespaces).lowercased() { byMessageID[id] = message.id }
+        }
+        var result: [UInt64: [(emoji: String, who: String)]] = [:]
+        for reaction in messages where reaction.isReaction {
+            guard let emoji = reaction.reactionEmoji else { continue }
+            let target = reaction.referencedIDs.reversed().lazy.compactMap { byMessageID[$0] }.first
+                ?? shown.last { $0.date <= reaction.date }?.id
+                ?? shown.last?.id
+            guard let target else { continue }
+            result[target, default: []].append((emoji, reaction.from.displayName))
+        }
+        return result
+    }
+
+    /// Reaction pills under a message: each emoji once, with a count when several people used it.
+    private static func reactionRow(_ reactions: [(emoji: String, who: String)]) -> String {
+        guard !reactions.isEmpty else { return "" }
+        var order: [String] = []
+        var people: [String: [String]] = [:]
+        for reaction in reactions {
+            if people[reaction.emoji] == nil { order.append(reaction.emoji) }
+            people[reaction.emoji, default: []].append(reaction.who)
+        }
+        let pills = order.map { emoji in
+            let who = people[emoji] ?? []
+            let count = who.count > 1 ? "<span class=\"count\">\(who.count)</span>" : ""
+            return "<span class=\"reaction\" title=\"\(GmailMIME.escape(who.joined(separator: ", ")))\">\(GmailMIME.escape(emoji))\(count)</span>"
+        }
+        return "<div class=\"reactions\">\(pills.joined())</div>"
+    }
+
+    private static func post(
+        _ message: GmailMessage,
+        isOpen: Bool,
+        isMine: Bool = false,
+        reactions: [(emoji: String, who: String)] = []
+    ) -> String {
         let name = GmailMIME.escape(message.from.displayName)
         let initial = GmailMIME.escape(String(message.from.displayName.prefix(1)).uppercased())
         let color = GmailFormat.hex(for: message.from.email)
@@ -1127,14 +1191,14 @@ enum GmailHTML {
         }
         let attachments = chips.isEmpty ? "" : "<div class=\"attachments\">\(chips.joined())</div>"
         return """
-        <details class="post"\(isOpen ? " open" : "")>
+        <details class="post\(isMine ? " mine" : "")"\(isOpen ? " open" : "")>
           <summary>
-            <span class="avatar" style="background:#\(color)">\(initial)</span>
-            <span class="who"><b>\(name)</b></span>
+            \(isMine ? "" : "<span class=\"avatar\" style=\"background:#\(color)\">\(initial)</span>")
+            <span class="who"><b>\(isMine ? "You" : name)</b></span>
             <a class="copy" id="copy-\(message.id)" href="\(copyScheme)://message/\(message.id)" title="Copy email" aria-label="Copy email" draggable="false">\(copyIcon)\(checkIcon)</a>
             <span class="date">\(GmailMIME.escape(date))</span>
           </summary>
-          <div class="content">\(content)\(attachments)</div>
+          <div class="content">\(content)\(attachments)\(reactionRow(reactions))</div>
         </details>
         """
     }
@@ -1200,6 +1264,13 @@ enum GmailHTML {
     .att.failed { background: rgba(229,83,75,.16); }
     @keyframes att-pulse { 50% { opacity: .45; } }
     .empty { color: rgba(127,127,127,1); }
+    .reactions { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .reaction { display: inline-flex; align-items: center; gap: 5px; font-size: 15px; line-height: 1; padding: 4px 9px; border-radius: 99px; background: rgba(127,127,127,.12); cursor: default; }
+    .reaction .count { font-size: 12px; font-weight: 500; color: rgba(127,127,127,1); }
+    .post.mine { margin-left: 72px; background: rgba(47,129,247,.09); border-color: rgba(47,129,247,.35); }
+    .post.mine[open] summary { border-bottom-color: rgba(47,129,247,.22); }
+    .post.mine .who { color: #2f81f7; }
+    body:has(.post.mine) .post:not(.mine) { margin-right: 72px; }
     """
 
     private static let frameCSS = """

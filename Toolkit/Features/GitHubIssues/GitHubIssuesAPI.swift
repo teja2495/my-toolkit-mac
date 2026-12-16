@@ -138,9 +138,36 @@ struct GitHubRelease: Codable, Identifiable, Hashable {
     let assets: [Asset]
     let zipballURL: URL?
     let tarballURL: URL?
+    /// Emoji reactions on the release. GitHub leaves it out when there are none.
+    let reactions: Reactions?
+
+    /// How many people reacted with each emoji.
+    struct Reactions: Codable, Hashable {
+        let plusOne: Int
+        let minusOne: Int
+        let laugh: Int
+        let hooray: Int
+        let confused: Int
+        let heart: Int
+        let rocket: Int
+        let eyes: Int
+
+        enum CodingKeys: String, CodingKey {
+            case laugh, hooray, confused, heart, rocket, eyes
+            case plusOne = "+1"
+            case minusOne = "-1"
+        }
+
+        /// The emoji with at least one reaction, in GitHub's order.
+        var counts: [(emoji: String, count: Int)] {
+            [("👍", plusOne), ("👎", minusOne), ("😄", laugh), ("🎉", hooray),
+             ("😕", confused), ("❤️", heart), ("🚀", rocket), ("👀", eyes)]
+                .filter { $0.1 > 0 }
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, body, draft, prerelease, author, assets
+        case id, name, body, draft, prerelease, author, assets, reactions
         case tagName = "tag_name"
         case bodyHTML = "body_html"
         case htmlURL = "html_url"

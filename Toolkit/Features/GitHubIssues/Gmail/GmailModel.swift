@@ -170,7 +170,7 @@ final class GmailModel: ObservableObject {
     func page(for thread: GmailThread) -> (key: String, html: String) {
         let key = "\(thread.id):" + thread.messages.map { String($0.id) }.joined(separator: ",")
         if let page = pages[thread.id], page.key == key { return page }
-        let page = (key, GmailHTML.page(for: thread))
+        let page = (key, GmailHTML.page(for: thread, myAddress: address))
         pages[thread.id] = page
         return page
     }

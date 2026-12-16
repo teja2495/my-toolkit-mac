@@ -1478,6 +1478,8 @@ private struct ImageViewer: View {
     /// GitHub's signed image links expire after a few minutes. On a failed load this gets a fresh
     /// link (once) by reloading the issue, and the viewer shows the image again.
     let refresh: () -> Void
+    /// The pointer is on the picture, which shows Copy and Download in its corner.
+    @State private var isHovered = false
 
     var body: some View {
         ZStack {
@@ -1487,11 +1489,22 @@ private struct ImageViewer: View {
 
             AsyncImage(url: image.url) { phase in
                 switch phase {
-                case .success(let image):
-                    image
+                case .success(let picture):
+                    let source = image.url
+                    picture
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(alignment: .topTrailing) {
+                            MediaHoverButtons(
+                                copy: { await IssueVideoWebView.perform(.copy, kind: .image, source: source) },
+                                download: { await IssueVideoWebView.perform(.download, kind: .image, source: source) }
+                            )
+                            .padding(10)
+                            .opacity(isHovered ? 1 : 0)
+                            .animation(.easeOut(duration: 0.12), value: isHovered)
+                        }
+                        .onHover { isHovered = $0 }
                         .shadow(radius: 24)
                         .transition(.opacity.combined(with: .scale(scale: 0.97)))
                 case .failure where !image.isFresh:
@@ -1646,6 +1659,23 @@ private struct IssueWebView: NSViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
+            // Copy and Download over an image or video.
+            if let url = navigationAction.request.url, url.scheme == GitHubIssueHTML.mediaScheme {
+                decisionHandler(.cancel)
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                guard navigationAction.targetFrame?.isMainFrame == true,
+                      let action = url.host.flatMap(IssueVideoWebView.MediaAction.init(rawValue:)),
+                      let kind = items.first(where: { $0.name == "kind" })?.value.flatMap(IssueVideoWebView.MediaKind.init(rawValue:)),
+                      let source = items.first(where: { $0.name == "src" })?.value.flatMap(URL.init(string:))
+                else { return }
+                Self.markMediaButton(url, state: "busy", in: webView)
+                Task { @MainActor [weak webView] in
+                    let worked = await IssueVideoWebView.perform(action, kind: kind, source: source)
+                    guard let webView else { return }
+                    Self.markMediaButton(url, state: worked ? "done" : "failed", in: webView)
+                }
+                return
+            }
             // The page's own links (including the inline editor's form submit) stay in the app.
             if let url = navigationAction.request.url, let link = GitHubIssueHTML.Link(url) {
                 onLink?(link)
@@ -1658,6 +1688,23 @@ private struct IssueWebView: NSViewRepresentable {
                 return
             }
             decisionHandler(.allow)
+        }
+
+        /// Shows a media button as working (`busy`), or a checkmark (`done`) or red (`failed`) for a moment.
+        private static func markMediaButton(_ url: URL, state: String, in webView: WKWebView) {
+            guard let data = try? JSONSerialization.data(withJSONObject: url.absoluteString, options: .fragmentsAllowed),
+                  let href = String(data: data, encoding: .utf8)
+            else { return }
+            let script = """
+            document.querySelectorAll('a.media-button').forEach(a => {
+              if (a.href !== \(href)) return;
+              a.classList.remove('busy', 'done', 'failed');
+              a.classList.add('\(state)');
+              clearTimeout(a.markTimer);
+              if ('\(state)' !== 'busy') a.markTimer = setTimeout(() => a.classList.remove('\(state)'), 1400);
+            });
+            """
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
         }
 
         /// The inline editor fits its text when it opens, then only grows. Resizing changes the
