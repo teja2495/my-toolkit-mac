@@ -1,10 +1,11 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import IOKit.ps
 
 /// Hard-coded global shortcuts that snap the focused window of the frontmost app.
 /// ⌥← left half, ⌥→ right half, ⌥↑ maximize, ⌥↓ minimize.
-/// Also ⌘⎋ to put the computer to sleep, ⌥R to restart, ⌥Q to quit and ⌥⇧Q to force quit the frontmost app,
+/// Also ⌘⎋ to put the computer to sleep (on AC power, where system sleep is disabled, it turns the displays off instead), ⌥R to restart, ⌥Q to quit and ⌥⇧Q to force quit the frontmost app,
 /// and brightness keys that change the external monitor, or the built-in display with ⌘.
 @MainActor
 final class WindowShortcutsFeature: AppFeature {
@@ -256,8 +257,18 @@ final class WindowShortcutsFeature: AppFeature {
     private func sleepComputer() {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        process.arguments = ["sleepnow"]
+        // On AC the Mac is kept awake, so only turn off the built-in and external displays;
+        // any key press or mouse movement wakes them.
+        process.arguments = [Self.isOnACPower() ? "displaysleepnow" : "sleepnow"]
         try? process.run()
+    }
+
+    private static func isOnACPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else {
+            return false
+        }
+        return (type as String) == kIOPMACPowerKey
     }
 
     private func moveFocusedWindow(to placement: Placement) {
