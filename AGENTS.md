@@ -10,6 +10,7 @@
 - Never run `git add` or `git commit` commands.
 - Follow existing architecture, folder structure, and UI patterns already present in the repo.
 - Keep features independent. Avoid cross-feature coupling unless there is a strong reason.
+- Don't add helper, hint, or instructional text to the UI (for example "Hold and drag to reorder"). I'm the only user and know how the app works. Add it only when I ask.
 - After every completed code-related task (skip documentation-only tasks), build and install the Release app by running the `release-my-toolkit-mac` alias (defined in `~/.zshrc` as `release_my_toolkit_mac`) from repo root:
   `/bin/zsh -ic 'release_my_toolkit_mac'`
   It builds the Release configuration, quits the running `/Applications/Toolkit.app`, replaces it with the new build, and relaunches it.
