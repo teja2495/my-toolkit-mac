@@ -50,13 +50,9 @@ struct SettingsSidebar: View {
         .scrollContentBackground(.hidden)
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack(spacing: 10) {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.18))
-                    .overlay(
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                    )
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
                     .frame(width: 28, height: 28)
 
                 VStack(alignment: .leading, spacing: 0) {

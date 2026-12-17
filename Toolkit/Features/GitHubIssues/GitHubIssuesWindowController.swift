@@ -2366,7 +2366,8 @@ struct LabelToggleChip: View {
     }
 }
 
-/// Comment box. Typing "@" suggests people from the thread; click one (or press Tab) to insert it.
+/// Comment box. Typing "@" suggests people from the thread: a lone suggestion goes in right away;
+/// otherwise Up/Down pick one and Return (or Tab, or a click) inserts it.
 private struct CommentComposer: View {
     @ObservedObject var model: GitHubIssuesModel
     let issue: GitHubIssue
@@ -2380,6 +2381,7 @@ private struct CommentComposer: View {
     @State private var isPosting = false
     @State private var error: String?
     @State private var textHeight: CGFloat = 0
+    @State private var highlightedSuggestion = 0
     @FocusState private var isFocused: Bool
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2404,7 +2406,8 @@ private struct CommentComposer: View {
         VStack(alignment: .leading, spacing: 8) {
             if !suggestions.isEmpty {
                 HStack(spacing: 6) {
-                    ForEach(suggestions, id: \.login) { user in
+                    ForEach(Array(suggestions.enumerated()), id: \.element.login) { index, user in
+                        let isHighlighted = index == highlightedSuggestion
                         Button {
                             insert(user)
                         } label: {
@@ -2416,7 +2419,8 @@ private struct CommentComposer: View {
                             .padding(.leading, 4)
                             .padding(.trailing, 9)
                             .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.primary.opacity(0.07)))
+                            .background(Capsule().fill(isHighlighted ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.07)))
+                            .overlay(Capsule().strokeBorder(isHighlighted ? Color.accentColor.opacity(0.6) : Color.clear))
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
@@ -2433,8 +2437,21 @@ private struct CommentComposer: View {
                         .focused($isFocused)
                         .disabled(isPosting)
                         .onKeyPress(.tab) {
-                            guard let first = suggestions.first else { return .ignored }
-                            insert(first)
+                            guard let user = highlightedUser else { return .ignored }
+                            insert(user)
+                            return .handled
+                        }
+                        .onKeyPress(keys: [.upArrow, .downArrow, .return]) { press in
+                            guard press.modifiers.isEmpty, !suggestions.isEmpty else { return .ignored }
+                            switch press.key {
+                            case .return:
+                                guard let user = highlightedUser else { return .ignored }
+                                insert(user)
+                            case .downArrow:
+                                highlightedSuggestion = (highlightedSuggestion + 1) % suggestions.count
+                            default:
+                                highlightedSuggestion = (highlightedSuggestion - 1 + suggestions.count) % suggestions.count
+                            }
                             return .handled
                         }
                     if text.isEmpty {
@@ -2506,11 +2523,22 @@ private struct CommentComposer: View {
         .padding(.horizontal, 32)
         .padding(.top, 12)
         .padding(.bottom, 14)
+        .onChange(of: text) { oldValue, newValue in
+            highlightedSuggestion = 0
+            // Typing "@" when only one person can be mentioned puts them in without asking.
+            if newValue == oldValue + "@", mention?.query.isEmpty == true, suggestions.count == 1 {
+                insert(suggestions[0])
+            }
+        }
         .onChange(of: existingFeatureReplyRequest) {
             // Keep anything already typed.
             if trimmed.isEmpty { text = Self.existingFeatureReply }
             isFocused = true
         }
+    }
+
+    private var highlightedUser: GitHubUser? {
+        suggestions.indices.contains(highlightedSuggestion) ? suggestions[highlightedSuggestion] : suggestions.first
     }
 
     private func insert(_ user: GitHubUser) {

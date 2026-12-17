@@ -19,14 +19,10 @@ struct AboutSettingsView: View {
                 SettingsCard {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 14) {
-                            ZStack {
-                                Circle()
-                                    .fill(Color.accentColor.opacity(0.18))
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            .frame(width: 44, height: 44)
+                            Image(nsImage: NSApp.applicationIconImage)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: 44, height: 44)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Toolkit")
