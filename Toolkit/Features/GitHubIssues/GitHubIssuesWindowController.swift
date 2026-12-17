@@ -2145,14 +2145,15 @@ private struct LabelChipGrid: View {
 
     /// Kinds of issue first; status labels second. Labels not listed go at the end of the second group.
     private static let firstGroup = ["feature", "enhancement", "bug", "question", "other"]
-    private static let secondGroup = ["pending-release", "agent-ready", "evidence required / invalid", "existing-feature", "low-priority"]
+    private static let secondGroup = ["pending-release", "agent-ready", "evidence required / invalid", "need-more-info", "existing-feature", "low-priority"]
+    private static let hidden: Set<String> = ["wontfix"]
 
     private var groups: [[GitHubLabel]] {
         func ordered(_ names: [String]) -> [GitHubLabel] {
             names.compactMap { name in labels.first { $0.name.lowercased() == name } }
         }
         let listed = Set(Self.firstGroup + Self.secondGroup)
-        let rest = labels.filter { !listed.contains($0.name.lowercased()) }
+        let rest = labels.filter { !listed.contains($0.name.lowercased()) && !Self.hidden.contains($0.name.lowercased()) }
         return [ordered(Self.firstGroup), ordered(Self.secondGroup) + rest].filter { !$0.isEmpty }
     }
 

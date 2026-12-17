@@ -93,7 +93,7 @@ final class GitHubIssuesModel: ObservableObject {
     static let closedLimit = 10
 
     /// Open issues with these labels are parked in the sidebar's Other section.
-    static let otherLabels: Set<String> = ["pending-release", "evidence required / invalid", "low-priority"]
+    static let otherLabels: Set<String> = ["pending-release", "evidence required / invalid", "need-more-info", "low-priority"]
 
     static func isOther(_ issue: GitHubIssue) -> Bool {
         issue.labels.contains { otherLabels.contains($0.name.lowercased()) }
