@@ -114,26 +114,7 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
         // -i: interactive selection (Space toggles window mode, Esc cancels).
         // PNG at the display's native backing resolution (2× on Retina); keeps the DPI metadata.
         runScreencapture(arguments: ["-i", "-t", "png", url.path]) { [weak self] in
-            self?.handleScreenshot(at: url, allowsFullScreen: true)
-        }
-    }
-
-    private func captureFullScreen() {
-        guard !isCapturingScreenshot else { return }
-        resultPanel.close()
-
-        let url = CaptureFiles.newURL(for: .screenshot)
-        var arguments = ["-x", "-t", "png"]
-        if let displayIndex = Self.displayIndexUnderMouse() {
-            arguments += ["-D", String(displayIndex)]
-        }
-        arguments.append(url.path)
-
-        // Give the popup a moment to disappear before grabbing the screen.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.runScreencapture(arguments: arguments) { [weak self] in
-                self?.handleScreenshot(at: url, allowsFullScreen: false)
-            }
+            self?.handleScreenshot(at: url)
         }
     }
 
@@ -161,7 +142,7 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
         }
     }
 
-    private func handleScreenshot(at url: URL, allowsFullScreen: Bool) {
+    private func handleScreenshot(at url: URL) {
         // No file means the user cancelled the selection.
         guard isStarted,
               let data = try? Data(contentsOf: url),
@@ -173,7 +154,7 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
 
         copyImageToClipboard(pngData: data)
 
-        var actions = [
+        let actions = [
             CaptureResultAction(title: "Edit", systemImage: "slider.horizontal.3", isCompact: true) { [weak self] in
                 self?.editScreenshot(at: url)
             },
@@ -183,18 +164,8 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
             },
             CaptureResultAction(title: "Pin", systemImage: "pin", isCompact: true) { [weak self] in
                 self?.pin(.image(image))
-            },
-            CaptureResultAction(title: "Open in Preview", systemImage: "eye") { [weak self] in
-                self?.resultPanel.close()
-                Self.open(url, withBundleIdentifier: "com.apple.Preview")
             }
         ]
-        if allowsFullScreen {
-            actions.append(CaptureResultAction(title: "Capture Full Screen", systemImage: "rectangle.dashed") { [weak self] in
-                self?.captureFullScreen()
-            })
-        }
-
         resultPanel.show(
             thumbnail: image,
             caption: "Copied to clipboard",
@@ -542,24 +513,6 @@ final class ScreenCaptureFeature: NSObject, AppFeature {
         } else {
             NSWorkspace.shared.open(url)
         }
-    }
-
-    /// `screencapture -D` numbers displays from 1, starting with the main display,
-    /// in the same order as `CGGetActiveDisplayList`.
-    private static func displayIndexUnderMouse() -> Int? {
-        let mouse = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }),
-              let displayID = screen.captureDisplayID else {
-            return nil
-        }
-
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
-        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return nil }
-
-        guard let index = displays.firstIndex(of: displayID) else { return nil }
-        return index + 1
     }
 
     /// Whether macOS's own ⌘⇧3 ("Save picture of screen as a file") is on. It takes priority

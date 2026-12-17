@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
+import VisionKit
 
 struct CaptureResultAction: Identifiable {
     let id = UUID()
@@ -29,6 +30,22 @@ final class CaptureKeyablePanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) {
         onCancel?()
+    }
+
+    /// Toolkit has no Edit menu, so route Cmd+C / Cmd+A to the Live Text overlay directly.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            switch event.charactersIgnoringModifiers {
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "a":
+                if NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self) { return true }
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }
 
@@ -250,6 +267,15 @@ private struct CaptureResultView: View {
         return rows
     }
 
+    /// Fits the image inside the card's content width and a 150pt height, like `.aspectRatio(.fit)`.
+    private func thumbnailSize(for image: NSImage) -> CGSize {
+        let maxWidth: CGFloat = 260
+        let maxHeight: CGFloat = 150
+        guard image.size.width > 0, image.size.height > 0 else { return CGSize(width: maxWidth, height: maxHeight) }
+        let scale = min(maxWidth / image.size.width, maxHeight / image.size.height)
+        return CGSize(width: (image.size.width * scale).rounded(), height: (image.size.height * scale).rounded())
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -264,16 +290,14 @@ private struct CaptureResultView: View {
             .padding(.leading, 4)
 
             if let thumbnail {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: 150)
+                LiveTextImageView(image: thumbnail)
+                    .frame(width: thumbnailSize(for: thumbnail).width, height: thumbnailSize(for: thumbnail).height)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.1))
                     )
+                    .frame(maxWidth: .infinity)
             }
 
             VStack(spacing: 2) {
@@ -387,5 +411,81 @@ private struct CaptureResultButton: View {
                 Spacer(minLength: 0)
             }
         }
+    }
+}
+
+/// The screenshot thumbnail with Live Text: text can be selected and copied directly, like Quick Look.
+/// Only text selection is enabled, so phone numbers, addresses and links aren't actionable.
+private struct LiveTextImageView: NSViewRepresentable {
+    let image: NSImage
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSImageView {
+        let imageView = FlexibleImageView()
+        imageView.image = image
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageAlignment = .alignCenter
+
+        let overlay = ImageAnalysisOverlayView()
+        overlay.preferredInteractionTypes = .textSelection
+        overlay.selectableItemsHighlighted = false
+        overlay.trackingImageView = imageView
+        overlay.delegate = context.coordinator
+        overlay.frame = imageView.bounds
+        overlay.autoresizingMask = [.width, .height]
+        imageView.addSubview(overlay)
+
+        context.coordinator.analyze(image, into: overlay)
+        return imageView
+    }
+
+    func updateNSView(_ nsView: NSImageView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: NSImageView, coordinator: Coordinator) {
+        coordinator.task?.cancel()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, ImageAnalysisOverlayViewDelegate {
+        private static let analyzer = ImageAnalyzer()
+        var task: Task<Void, Never>?
+
+        func analyze(_ image: NSImage, into overlay: ImageAnalysisOverlayView) {
+            guard ImageAnalyzer.isSupported,
+                  let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            task = Task { [weak overlay] in
+                let configuration = ImageAnalyzer.Configuration([.text])
+                guard let analysis = try? await Self.analyzer.analyze(cgImage, orientation: .up, configuration: configuration),
+                      !Task.isCancelled else { return }
+                overlay?.analysis = analysis
+            }
+        }
+
+        /// Drops any calling / messaging / FaceTime items the system may add for a selected phone number.
+        nonisolated func overlayView(
+            _ overlayView: ImageAnalysisOverlayView,
+            updatedMenuFor menu: NSMenu,
+            for event: NSEvent,
+            at point: CGPoint
+        ) -> NSMenu {
+            MainActor.assumeIsolated {
+                let blocked = ["call", "facetime", "message", "phone"]
+                for item in menu.items.reversed() {
+                    let title = item.title.lowercased()
+                    if blocked.contains(where: { title.contains($0) }) {
+                        menu.removeItem(item)
+                    }
+                }
+            }
+            return menu
+        }
+    }
+}
+
+/// An image view with no intrinsic size, so SwiftUI's frame decides its size instead of the image's pixels.
+private final class FlexibleImageView: NSImageView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
 }
