@@ -139,6 +139,21 @@ nonisolated struct GmailIssueDrafter {
         process.standardError = logHandle
         process.environment = Self.environment()
 
+        // Stopping the task (the Stop button) ends Codex too.
+        do {
+            try await withTaskCancellationHandler {
+                try await wait(for: process, log: log, logHandle: logHandle)
+            } onCancel: {
+                if process.isRunning { process.terminate() }
+            }
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
+        try Task.checkCancellation()
+    }
+
+    private func wait(for process: Process, log: URL, logHandle: FileHandle) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             process.terminationHandler = { process in
                 try? logHandle.close()
@@ -157,6 +172,7 @@ nonisolated struct GmailIssueDrafter {
             }
             do {
                 try process.run()
+                if Task.isCancelled { process.terminate() }
             } catch {
                 try? logHandle.close()
                 continuation.resume(throwing: DraftError.codexNotFound)

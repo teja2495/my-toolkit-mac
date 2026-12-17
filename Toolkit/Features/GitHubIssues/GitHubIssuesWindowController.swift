@@ -330,6 +330,7 @@ private struct IssuesWindowRoot: View {
                     let draft = try await GmailIssueDrafter().draft(
                         from: thread, myAddress: gmail.address, instructions: instructions
                     )
+                    try Task.checkCancellation()
                     _ = try await github.createIssue(
                         title: GitHubIssueKind.title(draft.title, kind: draft.type),
                         body: draft.description,

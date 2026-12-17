@@ -365,11 +365,27 @@ nonisolated enum GmailMIME {
             if line.hasPrefix(">") {
                 let rest = lines[index...].map { $0.trimmingCharacters(in: .whitespaces) }
                 if rest.allSatisfy({ $0.isEmpty || $0.hasPrefix(">") }) {
-                    return lines[..<index].joined(separator: "\n")
+                    return lines[..<attributionStart(before: index, in: lines)].joined(separator: "\n")
                 }
             }
         }
         return text
+    }
+
+    /// Where the line introducing a quote starts, in any language ("El mar, 8 dic 2026, 23:15,
+    /// Someone <a@b.com> escribió:"): up to three lines just above it, ending with ":" and
+    /// carrying an address or a date. The quote's own start when there's none.
+    private static func attributionStart(before quote: Int, in lines: [String]) -> Int {
+        var end = quote
+        while end > 0, lines[end - 1].trimmingCharacters(in: .whitespaces).isEmpty { end -= 1 }
+        for count in 1...3 where end - count >= 0 {
+            let start = end - count
+            let joined = lines[start..<end].map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
+            if joined.hasSuffix(":"), joined.contains("@") || joined.contains(where: \.isNumber) {
+                return start
+            }
+        }
+        return quote
     }
 
     private static let originalMessagePattern = #"-{2,}\s*original message\s*-{2,}"#

@@ -669,26 +669,38 @@ private struct GmailThreadHeader: View {
 private struct GmailConvertToIssueButton: View {
     let thread: GmailThread
     let convert: (GmailThread, String) async throws -> Void
-    @State private var isWorking = false
+    @State private var task: Task<Void, Never>?
     @State private var asksPrompt = false
     @State private var error: String?
 
     var body: some View {
-        Button {
-            asksPrompt = true
-        } label: {
-            HStack(spacing: 6) {
-                if isWorking {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "arrow.up.forward.square")
+        HStack(spacing: 6) {
+            Button {
+                asksPrompt = true
+            } label: {
+                HStack(spacing: 6) {
+                    if task != nil {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.up.forward.square")
+                    }
+                    Text(task != nil ? "Converting…" : "Convert to Issue")
                 }
-                Text(isWorking ? "Converting…" : "Convert to Issue")
+                .padding(.horizontal, 4)
             }
-            .padding(.horizontal, 4)
+            .disabled(task != nil)
+            .help("Draft a GitHub issue from this email with Codex and create it")
+
+            if task != nil {
+                Button {
+                    task?.cancel()
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                        .padding(.horizontal, 4)
+                }
+                .help("Stop converting")
+            }
         }
-        .disabled(isWorking)
-        .help("Draft a GitHub issue from this email with Codex and create it")
         .sheet(isPresented: $asksPrompt) {
             GmailConvertPromptSheet { run(instructions: $0) }
         }
@@ -703,15 +715,16 @@ private struct GmailConvertToIssueButton: View {
     }
 
     private func run(instructions: String) {
-        isWorking = true
         error = nil
-        Task {
+        task = Task {
             do {
                 try await convert(thread, instructions)
+            } catch is CancellationError {
+                // Stopped: nothing to report.
             } catch {
-                self.error = error.localizedDescription
+                if !Task.isCancelled { self.error = error.localizedDescription }
             }
-            isWorking = false
+            task = nil
         }
     }
 }
@@ -752,19 +765,16 @@ private struct GmailConvertPromptSheet: View {
             )
 
             HStack {
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Continue without Prompt") { finish("") }
                 Button("Convert") { finish(trimmed) }
                     .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
-                    .disabled(trimmed.isEmpty)
             }
         }
         .padding(20)
         .frame(width: 420)
         .onAppear { isFocused = true }
+        .onExitCommand { dismiss() }
     }
 
     private func finish(_ instructions: String) {

@@ -226,11 +226,8 @@ actor GmailClient {
                 message.wasUnread = isUnread
                 messages.append(message)
             }
-            let earliestKept = kept.map(\.message.date).min()
-            for (index, item) in pending.enumerated() {
-                // Replies show only what's new; the messages they quote are right above them.
-                // The first message keeps its quote, since what it quotes isn't shown.
-                let stripsQuote = index > 0 || earliestKept.map { $0 <= item.date } == true
+            // Every message shows only what its sender wrote, never the messages it quotes.
+            for item in pending {
                 let body: GmailMIME.Body
                 if let plan = item.plan {
                     let fetched = parts[item.uid]
@@ -258,10 +255,10 @@ actor GmailClient {
                     }
                     body = GmailMIME.compose(
                         html: text(plan.html), text: text(plan.text), images: images,
-                        inlineImages: inlineImages, attachments: plan.attachments, stripsQuote: stripsQuote
+                        inlineImages: inlineImages, attachments: plan.attachments, stripsQuote: true
                     )
                 } else {
-                    body = GmailMIME.body(of: parts[item.uid]?.section("") ?? Data(), stripsQuote: stripsQuote)
+                    body = GmailMIME.body(of: parts[item.uid]?.section("") ?? Data(), stripsQuote: true)
                 }
                 let fields = item.fields
                 let headers = item.headers
