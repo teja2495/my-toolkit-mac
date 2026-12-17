@@ -29,7 +29,7 @@ nonisolated struct GmailIssueDrafter {
 
     static let kinds = ["feature", "bug", "enhancement"]
 
-    func draft(from thread: GmailThread, myAddress: String) async throws -> Draft {
+    func draft(from thread: GmailThread, myAddress: String, instructions: String = "") async throws -> Draft {
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("gmail-issue-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -47,7 +47,7 @@ nonisolated struct GmailIssueDrafter {
             "--ephemeral",
             "--output-schema", schemaURL.path,
             "--output-last-message", outputURL.path,
-            Self.prompt(for: thread, myAddress: myAddress),
+            Self.prompt(for: thread, myAddress: myAddress, instructions: instructions),
         ])
 
         guard let data = try? Data(contentsOf: outputURL),
@@ -75,7 +75,7 @@ nonisolated struct GmailIssueDrafter {
     }
     """
 
-    private static func prompt(for thread: GmailThread, myAddress: String) -> String {
+    private static func prompt(for thread: GmailThread, myAddress: String, instructions: String) -> String {
         let me = myAddress.lowercased()
         let messages = thread.messages.filter { !$0.isReaction }.map { message in
             let who = message.from.email.lowercased() == me ? "App developer (me)" : "User"
@@ -88,6 +88,8 @@ nonisolated struct GmailIssueDrafter {
         // Long threads are cut from the start: the latest messages matter most.
         var conversation = messages.joined(separator: "\n\n")
         if conversation.count > 60_000 { conversation = "…" + conversation.suffix(60_000) }
+        let extra = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extraSection = extra.isEmpty ? "" : "\nAdditional instructions from the app developer (follow these):\n\(extra)\n"
 
         return """
         You turn an app user's feedback email thread into one GitHub issue for the app's repository. Reply with JSON only, matching the given schema.
@@ -97,6 +99,7 @@ nonisolated struct GmailIssueDrafter {
         - description: GitHub Markdown. A clear rewrite of the report in your own words, with steps to reproduce, expected versus actual behavior, and device, OS and app version when the thread gives them. Mention screenshots or attachments the thread has (they aren't included). End with "Reported via email on <Month D, YYYY>." using the first user message's date.
         - Privacy: the repository is public. Never include the reporter's name, email address, phone number or other personal details.
         - If the thread reports several things, describe them all in the one issue and pick the type that fits the main one.
+        \(extraSection)
 
         Email subject: \(thread.subject)
 

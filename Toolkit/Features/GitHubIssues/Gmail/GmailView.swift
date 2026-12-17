@@ -5,8 +5,9 @@ import WebKit
 /// The Gmail side of the issues window: threads on the left, the open conversation on the right.
 struct GmailView: View {
     @ObservedObject var model: GmailModel
-    /// Drafts an issue from a thread and creates it on GitHub. Nil hides the button.
-    var convertToIssue: ((GmailThread) async throws -> Void)?
+    /// Drafts an issue from a thread (with optional extra instructions for Codex) and creates it
+    /// on GitHub. Nil hides the button.
+    var convertToIssue: ((GmailThread, String) async throws -> Void)?
     @State private var columnVisibility = NavigationSplitViewVisibility.all
 
     var body: some View {
@@ -662,17 +663,19 @@ private struct GmailThreadHeader: View {
     }
 }
 
-/// Sends the thread to Codex for an issue title, description and kind, then creates the issue.
-/// While it works the button shows a spinner; a failure shows its reason in an alert.
+/// Asks for optional extra instructions, then sends the thread to Codex for an issue title,
+/// description and kind, and creates the issue. While it works the button shows a spinner;
+/// a failure shows its reason in an alert.
 private struct GmailConvertToIssueButton: View {
     let thread: GmailThread
-    let convert: (GmailThread) async throws -> Void
+    let convert: (GmailThread, String) async throws -> Void
     @State private var isWorking = false
+    @State private var asksPrompt = false
     @State private var error: String?
 
     var body: some View {
         Button {
-            run()
+            asksPrompt = true
         } label: {
             HStack(spacing: 6) {
                 if isWorking {
@@ -686,6 +689,9 @@ private struct GmailConvertToIssueButton: View {
         }
         .disabled(isWorking)
         .help("Draft a GitHub issue from this email with Codex and create it")
+        .sheet(isPresented: $asksPrompt) {
+            GmailConvertPromptSheet { run(instructions: $0) }
+        }
         .alert(
             "Couldn't convert to an issue",
             isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })
@@ -696,17 +702,74 @@ private struct GmailConvertToIssueButton: View {
         }
     }
 
-    private func run() {
+    private func run(instructions: String) {
         isWorking = true
         error = nil
         Task {
             do {
-                try await convert(thread)
+                try await convert(thread, instructions)
             } catch {
                 self.error = error.localizedDescription
             }
             isWorking = false
         }
+    }
+}
+
+/// Extra instructions for Codex before converting, or none.
+private struct GmailConvertPromptSheet: View {
+    let start: (String) -> Void
+    @State private var text = ""
+    @FocusState private var isFocused: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Convert to Issue")
+                .font(.headline)
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $text)
+                    .font(.system(size: 13))
+                    .scrollContentBackground(.hidden)
+                    .focused($isFocused)
+                if text.isEmpty {
+                    Text("Additional prompt…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(6)
+            .frame(height: 110)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05)))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.1))
+            )
+
+            HStack {
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Continue without Prompt") { finish("") }
+                Button("Convert") { finish(trimmed) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(trimmed.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .onAppear { isFocused = true }
+    }
+
+    private func finish(_ instructions: String) {
+        dismiss()
+        start(instructions)
     }
 }
 
