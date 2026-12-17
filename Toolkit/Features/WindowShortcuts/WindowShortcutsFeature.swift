@@ -71,6 +71,8 @@ final class WindowShortcutsFeature: AppFeature {
     static let forceQuitAppShortcutTitle = "Force quit focused app"
     static let openEnpassShortcutSymbol = "⌥ E"
     static let openEnpassShortcutTitle = "Open Enpass"
+    static let emojiPickerShortcutSymbol = "⌃ E"
+    static let emojiPickerShortcutTitle = "Open emoji picker"
     static let monitorBrightnessShortcutSymbol = "☀"
     static let monitorBrightnessShortcutTitle = "Change external monitor brightness"
     static let builtInBrightnessShortcutSymbol = "⌘ ☀"
@@ -161,6 +163,18 @@ final class WindowShortcutsFeature: AppFeature {
         ) {
             hotKeys.append(enpassHotKey)
         }
+        if let emojiHotKey = HotKey(
+            carbonKeyCode: kVK_ANSI_E,
+            carbonModifiers: controlKey,
+            onKeyDown: {
+                MainActor.assumeIsolated {
+                    Self.openEmojiPicker()
+                }
+            },
+            onKeyUp: {}
+        ) {
+            hotKeys.append(emojiHotKey)
+        }
     }
 
     func stop() {
@@ -216,6 +230,17 @@ final class WindowShortcutsFeature: AppFeature {
             configuration.activates = true
             configuration.createsNewApplicationInstance = false
             _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration)
+        }
+    }
+
+    private static func openEmojiPicker() {
+        // Send Control-Command-Space to keep text input in the frontmost app.
+        let space = CGKeyCode(kVK_Space)
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: space, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: space, keyDown: false) else { return }
+        for event in [down, up] {
+            event.flags = [.maskControl, .maskCommand]
+            event.post(tap: .cghidEventTap)
         }
     }
 

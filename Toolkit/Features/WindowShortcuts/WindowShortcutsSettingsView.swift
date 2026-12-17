@@ -61,6 +61,10 @@ struct WindowShortcutsSettingsView: View {
                             ShortcutBadge(symbol: WindowShortcutsFeature.sleepShortcutSymbol)
                         }
                         SettingsCardDivider()
+                        SettingsRow(WindowShortcutsFeature.emojiPickerShortcutTitle) {
+                            ShortcutBadge(symbol: WindowShortcutsFeature.emojiPickerShortcutSymbol)
+                        }
+                        SettingsCardDivider()
                         SettingsRow(WindowShortcutsFeature.openEnpassShortcutTitle) {
                             ShortcutBadge(symbol: WindowShortcutsFeature.openEnpassShortcutSymbol)
                         }
