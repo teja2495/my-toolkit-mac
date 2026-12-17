@@ -332,7 +332,7 @@ private struct IssuesWindowRoot: View {
                     )
                     try Task.checkCancellation()
                     _ = try await github.createIssue(
-                        title: GitHubIssueKind.title(draft.title, kind: draft.type),
+                        title: GitHubIssueKind.title(draft.title, kinds: [draft.type]),
                         body: draft.description,
                         labels: [draft.type]
                     )
@@ -2190,7 +2190,7 @@ private struct NewIssueForm: View {
 
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// The title without a kind prefix, if it has one.
+    /// The title without its kind prefixes, if it has any.
     private var titleWithoutPrefix: String { GitHubIssueKind.strippingPrefix(title) }
 
     var body: some View {
@@ -2262,11 +2262,10 @@ private struct NewIssueForm: View {
         .onAppear { titleFocused = true }
     }
 
-    /// Picking a kind label puts its prefix on the title, e.g. "[Feature] ...".
+    /// Picking kind labels puts their prefixes on the title, e.g. "[Enhancement] [Bug] ...".
     private func toggle(_ label: GitHubLabel, isOn: Bool) {
         if isOn { labels.remove(label.name) } else { labels.insert(label.name) }
-        let added: Set<String> = isOn ? [] : [label.name.lowercased()]
-        title = GitHubIssueKind.title(title, kind: GitHubIssueKind.kind(of: Array(labels), added: added))
+        title = GitHubIssueKind.title(title, kinds: GitHubIssueKind.kinds(of: Array(labels)))
     }
 
     private func create() {

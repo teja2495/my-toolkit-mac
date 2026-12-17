@@ -15,41 +15,50 @@ enum GitHubIssueKind {
         prefixes.contains { $0.label == label.lowercased() }
     }
 
-    /// The title without a kind prefix, if it has one.
-    static func strippingPrefix(_ title: String) -> String {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        for (_, prefix) in prefixes where trimmed.lowercased().hasPrefix(prefix.lowercased()) {
-            return String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+    /// The kinds of the prefixes the title starts with, in title order, and the title after them.
+    private static func splitPrefixes(_ title: String) -> (kinds: [String], rest: String) {
+        var rest = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var kinds: [String] = []
+        while let kind = prefixes.first(where: { rest.lowercased().hasPrefix($0.prefix.lowercased()) }) {
+            if !kinds.contains(kind.label) { kinds.append(kind.label) }
+            rest = String(rest.dropFirst(kind.prefix.count)).trimmingCharacters(in: .whitespaces)
         }
-        return trimmed
+        return (kinds, rest)
     }
 
-    /// The title with the prefix for `label`, or with no prefix when `label` is nil.
-    static func title(_ title: String, kind label: String?) -> String {
+    /// The title without its kind prefixes, if it has any.
+    static func strippingPrefix(_ title: String) -> String {
+        splitPrefixes(title).rest
+    }
+
+    /// The title with the prefixes for `labels` in `prefixes` order, e.g. "[Enhancement] [Bug] ...",
+    /// or with no prefix when none of them is a kind.
+    static func title(_ title: String, kinds labels: [String]) -> String {
         let rest = strippingPrefix(title)
-        guard let label, let kind = prefixes.first(where: { $0.label == label.lowercased() }) else { return rest }
-        return rest.isEmpty ? "\(kind.prefix) " : "\(kind.prefix) \(rest)"
+        let lowered = Set(labels.map { $0.lowercased() })
+        let prefix = prefixes.filter { lowered.contains($0.label) }.map(\.prefix).joined(separator: " ")
+        guard !prefix.isEmpty else { return rest }
+        return rest.isEmpty ? "\(prefix) " : "\(prefix) \(rest)"
     }
 
-    /// The kind the labels give: one just added wins, otherwise the first in `prefixes` order.
-    static func kind(of labels: [String], added: Set<String> = []) -> String? {
-        let lowered = labels.map { $0.lowercased() }
-        if let new = lowered.first(where: { added.contains($0) && isKind($0) }) { return new }
-        return prefixes.first { lowered.contains($0.label) }?.label
+    /// The kind labels among `labels`, in `prefixes` order.
+    static func kinds(of labels: [String]) -> [String] {
+        let lowered = Set(labels.map { $0.lowercased() })
+        return prefixes.map(\.label).filter(lowered.contains)
     }
 
     /// Kinds whose prefix is added to a loaded issue that lacks one.
     private static let autoPrefixed: Set<String> = ["feature", "enhancement", "bug"]
 
     /// The title an issue labelled feature, enhancement or bug should get, or nil if it's fine as is.
-    /// A prefix of one of those kinds, or of any kind the issue is labelled with, is left alone.
+    /// Prefixes already there of those kinds, or of any kind the issue is labelled with, are kept.
     static func missingPrefixTitle(_ title: String, labels: [String]) -> String? {
-        let lowered = labels.map { $0.lowercased() }
-        guard let kind = kind(of: lowered.filter(autoPrefixed.contains)) else { return nil }
-        let start = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let current = prefixes.first(where: { start.hasPrefix($0.prefix.lowercased()) })?.label,
-           autoPrefixed.contains(current) || lowered.contains(current) { return nil }
-        return self.title(title, kind: kind)
+        let labelled = kinds(of: labels)
+        let wanted = labelled.filter(autoPrefixed.contains)
+        let current = splitPrefixes(title).kinds
+        guard !wanted.isEmpty, !Set(wanted).isSubset(of: current) else { return nil }
+        let kept = current.filter { autoPrefixed.contains($0) || labelled.contains($0) }
+        return self.title(title, kinds: kept + labelled)
     }
 }
 
@@ -617,17 +626,15 @@ final class GitHubIssuesModel: ObservableObject {
         }
     }
 
-    /// Saves the labels; a change of kind label (feature, bug, …) also changes the title's prefix.
+    /// Saves the labels; a change of kind labels (feature, bug, …) also changes the title's prefixes.
     /// Shown at once; put back if GitHub refuses.
     func setLabels(_ names: [String], on issue: GitHubIssue) async throws {
         let before = currentCopy(of: issue)
-        let oldNames = Set(before.labels.map { $0.name.lowercased() })
-        let oldKind = GitHubIssueKind.kind(of: before.labels.map(\.name))
-        let added = Set(names.map { $0.lowercased() }).subtracting(oldNames)
-        let newKind = GitHubIssueKind.kind(of: names, added: added)
+        let oldKinds = GitHubIssueKind.kinds(of: before.labels.map(\.name))
+        let newKinds = GitHubIssueKind.kinds(of: names)
         var newTitle: String?
-        if newKind != oldKind {
-            let title = GitHubIssueKind.title(before.title, kind: newKind).trimmingCharacters(in: .whitespaces)
+        if newKinds != oldKinds {
+            let title = GitHubIssueKind.title(before.title, kinds: newKinds).trimmingCharacters(in: .whitespaces)
             if !title.isEmpty, title != before.title { newTitle = title }
         }
 
@@ -691,8 +698,8 @@ final class GitHubIssuesModel: ObservableObject {
         }
     }
 
-    /// Puts "[Feature]", "[Enhancement]" or "[Bug]" on loaded issues that have the label but not the
-    /// prefix, and saves the titles to GitHub. Runs apart from the refresh, so a reload doesn't cut a
+    /// Puts "[Feature]", "[Enhancement]" and/or "[Bug]" on loaded issues that have the labels but not
+    /// the prefixes, and saves the titles to GitHub. Runs apart from the refresh, so a reload doesn't cut a
     /// save short. Stops at the first failure; the next load tries again.
     private func addMissingTitlePrefixes() {
         guard titlePrefixTask == nil else { return }

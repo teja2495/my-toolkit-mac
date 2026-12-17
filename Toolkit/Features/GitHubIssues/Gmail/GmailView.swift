@@ -1008,6 +1008,10 @@ private struct GmailWebView: NSViewRepresentable {
         let isSameThread = coordinator.threadID == threadID
         coordinator.loadedKey = pageKey
         coordinator.threadID = threadID
+        // The same conversation with new messages (e.g. a reply just sent): swapped in place, as
+        // reloading the page would blank it and re-size every email on screen.
+        if isSameThread, coordinator.isLoaded, coordinator.replaceBody(with: html, in: webView) { return }
+        coordinator.isLoaded = false
         // Open at the start of the latest message.
         coordinator.scrollsToEnd = true
         // Another conversation fades in once its emails are laid out, instead of flashing.
@@ -1022,6 +1026,8 @@ private struct GmailWebView: NSViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var loadedKey: String?
+        /// The page finished loading, so its body can be swapped in place.
+        var isLoaded = false
         var threadID: UInt64?
         var scrollsToEnd = false
         var fadesIn = false
@@ -1160,7 +1166,30 @@ private struct GmailWebView: NSViewRepresentable {
             webView.alphaValue = 1
         }
 
+        /// Puts the new page's messages in place of the old ones and sizes them in the same step,
+        /// so nothing is drawn in between. False if `html` has no body to take.
+        func replaceBody(with html: String, in webView: WKWebView) -> Bool {
+            guard let start = html.range(of: "<body>"),
+                  let end = html.range(of: "</body>", options: .backwards, range: start.upperBound..<html.endIndex)
+            else { return false }
+            let body = Data(html[start.upperBound..<end.lowerBound].utf8).base64EncodedString()
+            let script = """
+            (() => { const bytes = Uint8Array.from(atob('\(body)'), c => c.charCodeAt(0));
+              document.body.innerHTML = new TextDecoder().decode(bytes); })();
+            \(Self.fitFramesScript(toLatest: true))
+            """
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
+            // Again once images have had a moment to load.
+            for delay in [0.4, 1.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak webView] in
+                    webView?.evaluateJavaScript(Self.fitFramesScript(toLatest: false), in: nil, in: .defaultClient) { _ in }
+                }
+            }
+            return true
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            isLoaded = true
             applyPadding(to: webView)
             let scroll = scrollsToEnd
             scrollsToEnd = false
