@@ -151,7 +151,7 @@ final class WritingFixFeature: AppFeature {
     }
 
     private func updateFocusedInput() async {
-        guard !isFixing else { return }
+        guard !isFixing, FocusedTextInputResolver.wasKeyPressedRecently else { return }
         let input = resolver.focusedTextInput()
         let axText = input.flatMap { resolver.text(in: $0) }
         let originalText = axText ?? keyboardBuffer.currentLine

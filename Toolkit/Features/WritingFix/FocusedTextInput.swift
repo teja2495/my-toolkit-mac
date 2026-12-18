@@ -13,6 +13,13 @@ struct FocusedTextInput {
 final class FocusedTextInputResolver {
     private let systemWideElement = AXUIElementCreateSystemWide()
 
+    /// Whether a key was pressed in the last second, in any app. Features that poll the focused
+    /// input for typed triggers skip the poll otherwise: each one sends the focused app dozens of
+    /// Accessibility requests, which makes selecting text in web pages (e.g. an open email) lag.
+    static var wasKeyPressedRecently: Bool {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 1
+    }
+
     func focusedTextInput() -> FocusedTextInput? {
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(

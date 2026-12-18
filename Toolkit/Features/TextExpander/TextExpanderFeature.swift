@@ -69,7 +69,7 @@ final class TextExpanderFeature: AppFeature {
     }
 
     private func checkAndExpand() {
-        guard !isExpanding else { return }
+        guard !isExpanding, FocusedTextInputResolver.wasKeyPressedRecently else { return }
         let input = resolver.focusedTextInput()
         let text = input.flatMap { resolver.text(in: $0) } ?? keyboardBuffer.currentLine
         guard let match = matchedEntry(in: text) else { return }

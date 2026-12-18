@@ -1234,7 +1234,6 @@ private struct PhoneDeviceGlyph: View {
     let isConnected: Bool
     let isError: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isPulsing = false
 
     private var tint: Color {
         if isConnected { return .green }
@@ -1245,11 +1244,8 @@ private struct PhoneDeviceGlyph: View {
     var body: some View {
         ZStack {
             if isConnected && !reduceMotion {
-                Circle()
-                    .stroke(Color.green.opacity(0.45), lineWidth: 1.5)
-                    .frame(width: 32, height: 32)
-                    .scaleEffect(isPulsing ? 1.3 : 1)
-                    .opacity(isPulsing ? 0 : 0.9)
+                PhonePulseRing()
+                    .frame(width: 44, height: 44)
             }
 
             Circle()
@@ -1261,20 +1257,60 @@ private struct PhoneDeviceGlyph: View {
                 .foregroundStyle(tint)
         }
         .frame(width: 36, height: 36)
-        .onAppear(perform: restartPulse)
-        .onChange(of: isConnected) {
-            restartPulse()
-        }
         .accessibilityHidden(true)
     }
+}
 
-    private func restartPulse() {
-        isPulsing = false
-        guard isConnected, !reduceMotion else { return }
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 2.2).repeatForever(autoreverses: false)) {
-                isPulsing = true
-            }
+/// The pulsing ring, as a Core Animation layer: a repeating SwiftUI animation re-renders the whole
+/// window on every frame, which kept the app at 20% CPU while Settings was open.
+private struct PhonePulseRing: NSViewRepresentable {
+    func makeNSView(context: Context) -> RingView { RingView() }
+    func updateNSView(_ view: RingView, context: Context) {}
+
+    final class RingView: NSView {
+        private let ring = CAShapeLayer()
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            ring.bounds = CGRect(x: 0, y: 0, width: 32, height: 32)
+            ring.path = CGPath(ellipseIn: ring.bounds, transform: nil)
+            ring.fillColor = nil
+            ring.strokeColor = NSColor.systemGreen.withAlphaComponent(0.45).cgColor
+            ring.lineWidth = 1.5
+            ring.opacity = 0
+            layer?.addSublayer(ring)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ring.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            CATransaction.commit()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            ring.removeAllAnimations()
+            guard window != nil else { return }
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 1
+            scale.toValue = 1.3
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.9
+            fade.toValue = 0
+            let pulse = CAAnimationGroup()
+            pulse.animations = [scale, fade]
+            pulse.duration = 2.2
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            pulse.repeatCount = .infinity
+            pulse.isRemovedOnCompletion = false
+            ring.add(pulse, forKey: "pulse")
         }
     }
 }
