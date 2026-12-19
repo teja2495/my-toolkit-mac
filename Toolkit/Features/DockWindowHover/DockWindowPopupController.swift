@@ -695,6 +695,10 @@ final class DockWindowPopupController {
         configuration.activates = true
 
         if let bundleURL = NSRunningApplication(processIdentifier: processIdentifier)?.bundleURL ?? bundleURL {
+            if Bundle(url: bundleURL)?.bundleIdentifier == ProjectEditorBundle.t3Code {
+                openT3CodeFolder(folderURL.path, bundleURL: bundleURL, configuration: configuration)
+                return
+            }
             NSWorkspace.shared.open(
                 [folderURL],
                 withApplicationAt: bundleURL,
@@ -702,6 +706,25 @@ final class DockWindowPopupController {
             ) { _, _ in }
         } else {
             NSWorkspace.shared.open(folderURL)
+        }
+    }
+
+    private func openT3CodeFolder(
+        _ path: String,
+        bundleURL: URL,
+        configuration: NSWorkspace.OpenConfiguration
+    ) {
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { _, _ in }
+        Task {
+            // `t3 app` only reaches a running app, so retry while it finishes launching.
+            for _ in 0..<15 {
+                let result = await ProcessRunner.run(
+                    executable: "\(NSHomeDirectory())/.t3/bin/t3",
+                    arguments: ["app", path]
+                )
+                if result.status == 0 || result.status == 127 { return }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
     }
 

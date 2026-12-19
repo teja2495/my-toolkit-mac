@@ -436,7 +436,7 @@ final class VSCodeGitRepoModel: ObservableObject {
     }
 }
 
-private enum ProcessRunner {
+enum ProcessRunner {
     struct Result {
         let status: Int32
         let stdout: String

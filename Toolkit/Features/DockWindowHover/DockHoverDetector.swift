@@ -107,8 +107,8 @@ final class DockHoverDetector {
 
         guard let dockItemFrame = frame(of: element) else { return nil }
 
-        // VS Code's (or Zed's) Dock item remains available after the app quits. Keep it
-        // eligible so its configured folder shortcuts can also launch the editor.
+        // A project app's Dock item remains available after the app quits. Keep it
+        // eligible so its configured folder shortcuts can also launch the app.
         guard let runningApplication else {
             guard isVSCodeBundle(bundleIdentifierFromURL), let bundleIdentifierFromURL else {
                 return nil
