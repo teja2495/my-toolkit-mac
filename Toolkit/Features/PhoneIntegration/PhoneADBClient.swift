@@ -143,19 +143,47 @@ nonisolated enum PhoneADBClient {
         }
     }
 
-    static func thumbnail(serial: String, file: PhoneFileItem) -> Data? {
+    /// Reads the thumbnails MediaStore already generated, in one ADB call. Files without one are left out.
+    static func cachedThumbnails(serial: String, files: [PhoneFileItem]) -> [String: Data] {
+        var idsByPath: [String: String] = [:]
+        for file in files {
+            // MediaStore keeps generated thumbnails here, named by media id.
+            let directory = file.mimeType.hasPrefix("image/") ? "Pictures" : "Movies"
+            idsByPath["/storage/emulated/0/\(directory)/.thumbnails/\(file.id).jpg"] = file.id
+        }
+        guard !idsByPath.isEmpty else { return [:] }
+
+        // Prints a "size path" line per existing file, a blank line, then the contents in the same order.
+        let paths = idsByPath.keys.map(shellQuoted).joined(separator: " ")
+        let script = "stat -c '%s %n' \(paths) 2>/dev/null; echo; cat \(paths) 2>/dev/null"
+        guard let data = try? run(["-s", serial, "exec-out", script], timeout: 15).data else { return [:] }
+
+        var entries: [(id: String, size: Int)] = []
+        var cursor = data.startIndex
+        while let lineEnd = data[cursor...].firstIndex(of: UInt8(ascii: "\n")) {
+            let line = String(decoding: data[cursor..<lineEnd], as: UTF8.self)
+            cursor = data.index(after: lineEnd)
+            if line.isEmpty { break }
+            let parts = line.split(separator: " ", maxSplits: 1)
+            guard parts.count == 2, let size = Int(parts[0]), let id = idsByPath[String(parts[1])] else { return [:] }
+            entries.append((id, size))
+        }
+
+        var thumbnails: [String: Data] = [:]
+        for entry in entries {
+            guard data.endIndex - cursor >= entry.size else { break }
+            let end = cursor + entry.size
+            thumbnails[entry.id] = downsampledImageData(from: Data(data[cursor..<end]))
+            cursor = end
+        }
+        return thumbnails
+    }
+
+    /// Builds a thumbnail from the full file, for files MediaStore has no thumbnail for.
+    static func generatedThumbnail(serial: String, file: PhoneFileItem) -> Data? {
         guard let path = file.adbPath else { return nil }
         let isImage = file.mimeType.hasPrefix("image/")
-        let isVideo = file.mimeType.hasPrefix("video/")
-        guard isImage || isVideo else { return nil }
-
-        // MediaStore keeps generated thumbnails here, named by media id.
-        let cacheDirectory = isImage ? "Pictures" : "Movies"
-        let cachedPath = "/storage/emulated/0/\(cacheDirectory)/.thumbnails/\(file.id).jpg"
-        if let data = try? run(["-s", serial, "exec-out", "cat \(shellQuoted(cachedPath)) 2>/dev/null"], timeout: 10).data,
-           let thumbnail = downsampledImageData(from: data) {
-            return thumbnail
-        }
+        guard isImage || file.mimeType.hasPrefix("video/") else { return nil }
 
         if isImage {
             guard file.size <= maxImageBytesForThumbnail,

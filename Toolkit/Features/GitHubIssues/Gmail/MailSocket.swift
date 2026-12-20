@@ -86,14 +86,14 @@ nonisolated final class MailSocket: @unchecked Sendable {
     }
 
     /// The next line, without its CRLF.
-    func readLine() async throws -> Data {
+    func readLine(timeout: Double = 30) async throws -> Data {
         while true {
             if let range = buffer.firstRange(of: Data([13, 10])) {
                 let line = buffer.subdata(in: buffer.startIndex..<range.lowerBound)
                 buffer.removeSubrange(buffer.startIndex..<range.upperBound)
                 return line
             }
-            try await receiveMore()
+            try await receiveMore(timeout: timeout)
         }
     }
 
@@ -106,8 +106,8 @@ nonisolated final class MailSocket: @unchecked Sendable {
         return Data(chunk)
     }
 
-    private func receiveMore() async throws {
-        let timer = watchdog(30)
+    private func receiveMore(timeout: Double = 30) async throws {
+        let timer = watchdog(timeout)
         defer { timer.cancel() }
         let chunk: Data = try await withCheckedThrowingContinuation { continuation in
             connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in

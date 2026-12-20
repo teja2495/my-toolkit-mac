@@ -86,6 +86,21 @@ actor GmailClient {
         session = nil
     }
 
+    // MARK: Watching
+
+    /// Listens for inbox changes on a connection of its own, so it never holds up other work.
+    /// Throws when that connection ends; cancelling the task closes it.
+    nonisolated func watchInbox(onChange: @Sendable () async -> Void) async throws {
+        let session = try await IMAPSession.connect(address: address, password: password)
+        defer { session.close() }
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await session.idleOnInbox(onChange: onChange)
+        } onCancel: {
+            session.close()
+        }
+    }
+
     // MARK: Reading
 
     /// Checks the address and password by signing in.
@@ -141,7 +156,8 @@ actor GmailClient {
     /// sent) is seen.
     /// `known` are messages already downloaded (kept on disk): a message never changes, so only
     /// their flags and labels are asked for again, and only new messages are downloaded.
-    func thread(_ id: UInt64, rescan: Bool = false, known: [GmailMessage] = []) async throws -> GmailThread {
+    /// `marksRead` is off when a thread is only downloaded ahead of being opened.
+    func thread(_ id: UInt64, rescan: Bool = false, known: [GmailMessage] = [], marksRead: Bool = true) async throws -> GmailThread {
         try await withSession { session in
             let uids = try await self.threadUIDs(session, id, rescan: rescan).suffix(30)
             guard !uids.isEmpty else { return GmailThread(id: id, messages: []) }
@@ -283,7 +299,7 @@ actor GmailClient {
                     wasUnread: isUnread
                 ))
             }
-            if !unread.isEmpty {
+            if marksRead, !unread.isEmpty {
                 try await session.run([.raw("UID STORE \(unread.joined(separator: ",")) +FLAGS.SILENT (\\Seen)")])
             }
             messages.sort { $0.date < $1.date }

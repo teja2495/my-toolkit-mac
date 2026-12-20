@@ -2,8 +2,8 @@ import AppKit
 import Combine
 import Foundation
 
-/// The Gmail side of the issues window. Like the GitHub side, it loads only when shown
-/// (at most once a minute) or when you refresh; nothing polls.
+/// The Gmail side of the issues window. It loads when shown (at most once a minute) or when
+/// you refresh, and while it's on screen Gmail says when the inbox changes; nothing polls.
 ///
 /// Opened conversations are kept in memory, so going back to one shows it at once. Gmail is
 /// still asked behind it for messages that aren't here yet, as the inbox list can't tell:
@@ -57,6 +57,10 @@ final class GmailModel: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var archivedTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
+    private var watchTask: Task<Void, Never>?
+    /// Asked to refresh while a load was running: load once more after it.
+    private var needsRefresh = false
     private var labelsRefreshed: Date?
     private var archivedRefreshed: Date?
 
@@ -232,6 +236,69 @@ final class GmailModel: ObservableObject {
         return fresh
     }
 
+    // MARK: Watching
+
+    /// Whether the Gmail side is on screen, so new mail should show as it arrives.
+    var isWatching = false {
+        didSet { if isWatching != oldValue { restartWatching() } }
+    }
+
+    /// Connects again, also after sleep, which can leave the old connection dead but open.
+    func restartWatching() {
+        watchTask?.cancel()
+        watchTask = nil
+        guard isWatching else { return }
+        watchTask = Task { [weak self] in
+            var delay = 1.0
+            while true {
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let client = try? self?.currentClient() else { return }
+                let started = Date()
+                do {
+                    try await client.watchInbox { [weak self] in await self?.inboxChanged() }
+                } catch GmailError.authentication {
+                    return
+                } catch {}
+                // Straight back after a normal drop; slower each time while Gmail is unreachable.
+                delay = Date().timeIntervalSince(started) > 60 ? 1 : min(delay * 2, 60)
+            }
+        }
+    }
+
+    private func inboxChanged() {
+        guard isWatching else { return }
+        if isLoading { needsRefresh = true } else { refresh() }
+    }
+
+    /// Downloads unread conversations ahead of time (without marking them read), so opening one
+    /// shows its new message at once.
+    private func prefetchUnread() {
+        prefetchTask?.cancel()
+        let ids = threads.filter(\.isUnread).prefix(10).map(\.id)
+        prefetchTask = Task {
+            for id in ids {
+                var retryDelays = Self.arrivalRetries
+                while id != selection, summary(id) != nil,
+                      cache[id].map({ isMissingLatest($0.thread) }) ?? true {
+                    let changes = labelChanges
+                    guard let fetched = try? await currentClient().thread(
+                        id, rescan: true, known: cache[id]?.thread.messages ?? [], marksRead: false
+                    ), !Task.isCancelled else { return }
+                    // Opened, moved or trashed meanwhile: leave it to that.
+                    guard changes == labelChanges, id != selection, summary(id) != nil else { break }
+                    if !fetched.messages.isEmpty { store(keepingLocalReplies(fetched)) }
+                    guard isMissingLatest(fetched), !retryDelays.isEmpty else { break }
+                    try? await Task.sleep(for: .seconds(retryDelays.removeFirst()))
+                    guard !Task.isCancelled else { return }
+                }
+            }
+        }
+    }
+
+    /// New mail can reach the inbox a few seconds before the conversation, so it's asked for
+    /// again after these waits until the message the list shows is there.
+    private static let arrivalRetries = [0.5, 1.0, 1.5, 2.0, 3.0, 5.0]
+
     // MARK: Loading
 
     func refreshIfStale() {
@@ -248,17 +315,32 @@ final class GmailModel: ObservableObject {
         loadDiskCacheIfNeeded()
         isLoading = true
         loadTask = Task {
-            defer { isLoading = false }
+            defer {
+                if !Task.isCancelled {
+                    isLoading = false
+                    if needsRefresh {
+                        needsRefresh = false
+                        refresh()
+                    }
+                }
+            }
             do {
                 let client = try currentClient()
-                let result = try await client.threads(in: "INBOX")
+                var changes = labelChanges
+                var result = try await client.threads(in: "INBOX")
+                // Something was archived, moved or trashed meanwhile: this list may predate it.
+                while changes != labelChanges, !Task.isCancelled {
+                    changes = labelChanges
+                    result = try await client.threads(in: "INBOX")
+                }
+                guard !Task.isCancelled else { return }
+                if threads != result { threads = result }
                 // Labels rarely change: list them at most every 10 minutes.
                 var fetchedLabels: [String]?
                 if labels.isEmpty || labelsRefreshed.map({ Date().timeIntervalSince($0) > 600 }) ?? true {
                     fetchedLabels = try? await client.labels()
                 }
                 guard !Task.isCancelled else { return }
-                if threads != result { threads = result }
                 // A thread with new mail is in the inbox even if older messages were archived.
                 let inboxIDs = Set(result.map(\.id))
                 if archived.contains(where: { inboxIDs.contains($0.id) }) {
@@ -276,6 +358,7 @@ final class GmailModel: ObservableObject {
                 if showsArchived || archivedRefreshed == nil { loadArchived() }
                 // The open conversation is checked too; only new messages are downloaded.
                 if case .loaded = detail { reloadDetail(quietly: true) }
+                prefetchUnread()
             } catch is CancellationError {
                 return
             } catch {
@@ -346,9 +429,7 @@ final class GmailModel: ObservableObject {
         if !quietly { detail = .loading }
         detailTask = Task {
             do {
-                // New mail can reach the inbox a few seconds before the conversation, so it's
-                // asked for again until the message the list shows is here.
-                var retryDelays = [2.0, 3.0, 5.0]
+                var retryDelays = Self.arrivalRetries
                 while true {
                     // Only messages that aren't saved yet are downloaded.
                     let known = cache[id]?.thread.messages ?? []
@@ -464,6 +545,7 @@ final class GmailModel: ObservableObject {
     /// Moves the thread to Gmail's Trash (kept there for 30 days).
     func trash(_ threadID: UInt64) async throws {
         let client = try currentClient()
+        labelChanges += 1
         removeFromLists(threadID)
         forget(threadID)
         try await client.trash(threadID)
@@ -605,7 +687,9 @@ final class GmailModel: ObservableObject {
         cachedCredentials = nil
         Task { await old?.close() }
         loadTask?.cancel()
+        prefetchTask?.cancel()
         isLoading = false
+        needsRefresh = false
         threads = []
         archived = []
         labels = []
@@ -621,5 +705,6 @@ final class GmailModel: ObservableObject {
         selection = nil
         lastRefreshed = nil
         errorMessage = nil
+        restartWatching()
     }
 }

@@ -32,6 +32,7 @@ extension View {
 }
 
 /// The GitHub Issues window. It loads data only when it opens (at most once a minute) or you refresh; nothing polls.
+/// The Gmail side also listens for new mail while it's showing.
 @MainActor
 final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
     /// Created on first use, so a disabled feature never builds the window.
@@ -67,6 +68,12 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
         fitRailToWindowButtons()
         if window.frame.origin == .zero { window.center() }
+        sourceObserver = state.$source.sink { [weak self] source in
+            guard let self else { return }
+            self.gmail.isWatching = source == .gmail && self.window?.isVisible == true
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in self?.gmail.restartWatching() }
         // ⌘⇧+ and ⌘⇧− change the text size while this window is in front.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window,
@@ -110,6 +117,8 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private var keyMonitor: Any?
+    private var sourceObserver: AnyCancellable?
+    private var wakeObserver: AnyCancellable?
     private var contextMenuMonitor: Any?
 
     /// Right-click anywhere (except in a text box) shows Reload and the GitHub links.
@@ -264,16 +273,19 @@ final class GitHubIssuesWindowController: NSWindowController, NSWindowDelegate {
         }
         model.refreshReleases(force: false)
         if state.source == .gmail { gmail.refreshIfStale() }
+        gmail.isWatching = state.source == .gmail
         GitHubIssuesDockIcon.windowDidOpen { [weak self] in self?.window?.close() }
     }
 
     func hide() {
         let wasVisible = window?.isVisible == true
         window?.orderOut(nil)
+        gmail.isWatching = false
         if wasVisible { GitHubIssuesDockIcon.windowDidClose() }
     }
 
     func windowWillClose(_ notification: Notification) {
+        gmail.isWatching = false
         GitHubIssuesDockIcon.windowDidClose()
     }
 }

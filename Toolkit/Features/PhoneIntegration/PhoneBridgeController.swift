@@ -11,6 +11,9 @@ import UniformTypeIdentifiers
 @MainActor
 final class PhoneBridgeController: ObservableObject {
     private static let maxFilesPerCategory = 30
+    private static let adbThumbnailBatchSize = 10
+    private static let adbGeneratedThumbnailBatchSize = 3
+    private static let maxCachedADBThumbnails = 500
     private static let maxShareChunkSizeBytes = 256 * 1024
     private static let nonDocumentFileExtensions: Set<String> = [
         "apk",
@@ -48,6 +51,8 @@ final class PhoneBridgeController: ObservableObject {
     @Published private(set) var transferStatusMessage: String = ""
     /// Name of the paired phone when its files are being read over ADB instead of the network bridge.
     @Published private(set) var adbDeviceName: String?
+    /// Name of a paired phone that ADB can reach but that stays unused after a manual disconnect.
+    @Published private(set) var disconnectedADBDeviceName: String?
     @Published var selectedCategory: PhoneFileCategory = .photosVideos {
         didSet {
             refreshVisibleFileItems()
@@ -81,6 +86,8 @@ final class PhoneBridgeController: ObservableObject {
     private var fileRequestRetryTask: Task<Void, Never>?
     private var reconnectingServiceNames: Set<String> = []
     private var manuallyDisconnectedServiceName: String?
+    /// Set by a manual disconnect; keeps ADB and auto-reconnect off until the user connects again.
+    private var isManuallyDisconnected = false
     private var cachedFileItemsByCategory: [PhoneFileCategory: [PhoneFileItem]] = [:]
     private var queuedFileCategories: [PhoneFileCategory] = []
     private var activeFileRequestCategory: PhoneFileCategory?
@@ -110,6 +117,8 @@ final class PhoneBridgeController: ObservableObject {
     private var adbMonitorTask: Task<Void, Never>?
     private var adbListTask: Task<Void, Never>?
     private var adbThumbnailTask: Task<Void, Never>?
+    /// Keeps loaded thumbnails across ADB reconnects, which clear the file lists.
+    private var adbThumbnailCache: [String: Data] = [:]
 
     init() {
         trustedDevices = store.trustedDevices()
@@ -252,6 +261,7 @@ final class PhoneBridgeController: ObservableObject {
         isLoadingFiles = false
         connectedServiceName = nil
         manuallyDisconnectedServiceName = nil
+        isManuallyDisconnected = false
         allDiscoveredDevices = []
         discoveredDevices = []
         reconnectingServiceNames = []
@@ -313,6 +323,8 @@ final class PhoneBridgeController: ObservableObject {
         }
         pendingPairing = nil
         manuallyDisconnectedServiceName = nil
+        isManuallyDisconnected = false
+        disconnectedADBDeviceName = nil
         connectionState = .pairing
 
         connectingConnection?.cancel()
@@ -408,6 +420,29 @@ final class PhoneBridgeController: ObservableObject {
             return
         }
 
+        attemptAutoReconnectIfPossible()
+    }
+
+    /// Disconnects the phone from both the network bridge and ADB.
+    func disconnectPhone() {
+        isManuallyDisconnected = true
+        if let connectingConnection {
+            connectingConnection.cancel()
+            self.connectingConnection = nil
+            connectionState = browser == nil ? .idle : .browsing
+        }
+        disconnect()
+        setADBDevice(nil)
+        isLoadingFiles = false
+        fileBrowserMessage = "Pair and connect to an Android phone to browse files."
+        transferStatusMessage = ""
+        restartADBMonitoring()
+    }
+
+    func connectViaADB() {
+        isManuallyDisconnected = false
+        disconnectedADBDeviceName = nil
+        restartADBMonitoring()
         attemptAutoReconnectIfPossible()
     }
 
@@ -1902,6 +1937,7 @@ final class PhoneBridgeController: ObservableObject {
 
     private func attemptAutoReconnectIfPossible() {
         guard activePairing == nil else { return }
+        guard !isManuallyDisconnected else { return }
         guard connectingConnection == nil else { return }
         guard pendingPairing == nil else { return }
         guard connectedServiceName == nil else { return }
@@ -1959,11 +1995,13 @@ final class PhoneBridgeController: ObservableObject {
         adbMonitorTask?.cancel()
         adbMonitorTask = nil
         adbDeviceDetailsBySerial = [:]
+        disconnectedADBDeviceName = nil
         setADBDevice(nil)
     }
 
     private func checkADBDevices() async {
         guard PhoneADBClient.isAvailable else {
+            disconnectedADBDeviceName = nil
             setADBDevice(nil)
             return
         }
@@ -1977,7 +2015,12 @@ final class PhoneBridgeController: ObservableObject {
         }
         guard !Task.isCancelled else { return }
         let devices = serials.compactMap { adbDeviceDetailsBySerial[$0] }
-        setADBDevice(matchingADBDevice(in: devices))
+        let match = matchingADBDevice(in: devices)
+        let disconnectedName = isManuallyDisconnected ? match?.name : nil
+        if disconnectedADBDeviceName != disconnectedName {
+            disconnectedADBDeviceName = disconnectedName
+        }
+        setADBDevice(isManuallyDisconnected ? nil : match)
     }
 
     /// Only uses ADB for the phone Toolkit is paired with: the connected bridge device
@@ -2041,7 +2084,7 @@ final class PhoneBridgeController: ObservableObject {
         adbThumbnailTask?.cancel()
         adbThumbnailTask = nil
         isLoadingFiles = true
-        fileBrowserMessage = "Loading \(selectedCategory.title.lowercased()) from \(device.name) over USB..."
+        fileBrowserMessage = "Loading \(selectedCategory.title.lowercased()) from \(device.name) over ADB..."
         let categories = orderedRefreshCategories()
         let limit = Self.maxFilesPerCategory
         adbListTask = Task { [weak self] in
@@ -2061,7 +2104,7 @@ final class PhoneBridgeController: ObservableObject {
                         uniquingKeysWith: { first, _ in first }
                     )
                     self.cachedFileItemsByCategory[category] = self.limitedFiles(files, for: category).map {
-                        $0.withThumbnailData(previousThumbnails[$0.id])
+                        $0.withThumbnailData(self.adbThumbnailCache[self.adbThumbnailKey(for: $0, device: device)] ?? previousThumbnails[$0.id])
                     }
                 case .failure(let error):
                     self.logger.error("ADB listing failed category=\(category.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -2071,41 +2114,92 @@ final class PhoneBridgeController: ObservableObject {
                     }
                 }
                 self.refreshVisibleFileItems()
+                self.loadADBThumbnails(device)
             }
             guard let self, !Task.isCancelled else { return }
             self.adbListTask = nil
             self.isLoadingFiles = false
             self.refreshVisibleFileItems()
-            self.loadADBThumbnails(device)
         }
     }
 
+    /// Loads missing thumbnails, visible files first. A running load also picks up categories listed later.
     private func loadADBThumbnails(_ device: PhoneADBDevice) {
-        adbThumbnailTask?.cancel()
-        let visibleIDs = Set(fileItems.map(\.id))
-        var seen: Set<String> = []
-        let pending = (fileItems + cachedFileItemsByCategory.values.joined())
-            .filter { item in
-                item.thumbnailData == nil &&
-                (item.mimeType.hasPrefix("image/") || item.mimeType.hasPrefix("video/")) &&
-                seen.insert(item.id).inserted
-            }
-            .sorted { visibleIDs.contains($0.id) && !visibleIDs.contains($1.id) }
-        guard !pending.isEmpty else { return }
+        guard adbThumbnailTask == nil else { return }
         adbThumbnailTask = Task { [weak self] in
-            for file in pending {
-                let data = await Task.detached { PhoneADBClient.thumbnail(serial: device.serial, file: file) }.value
-                guard !Task.isCancelled, let self, self.adbDevice?.serial == device.serial else { return }
-                guard let data else { continue }
-                for (category, items) in self.cachedFileItemsByCategory {
-                    self.cachedFileItemsByCategory[category] = items.map {
-                        $0.id == file.id ? $0.withThumbnailData(data) : $0
-                    }
+            var attemptedIDs: Set<String> = []
+            var uncachedFiles: [PhoneFileItem] = []
+            while !Task.isCancelled {
+                guard let self, self.adbDevice?.serial == device.serial else { return }
+                let batch = self.nextADBThumbnailBatch(excluding: attemptedIDs)
+                let thumbnails: [String: Data]
+                let files: [PhoneFileItem]
+                if !batch.isEmpty {
+                    files = batch
+                    attemptedIDs.formUnion(batch.map(\.id))
+                    thumbnails = await Task.detached {
+                        PhoneADBClient.cachedThumbnails(serial: device.serial, files: batch)
+                    }.value
+                    uncachedFiles += batch.filter { thumbnails[$0.id] == nil }
+                } else if !uncachedFiles.isEmpty {
+                    files = Array(uncachedFiles.prefix(Self.adbGeneratedThumbnailBatchSize))
+                    uncachedFiles.removeFirst(files.count)
+                    thumbnails = await self.generateADBThumbnails(for: files, device: device)
+                } else {
+                    self.adbThumbnailTask = nil
+                    return
                 }
-                self.refreshVisibleFileItems()
+                guard !Task.isCancelled, self.adbDevice?.serial == device.serial else { return }
+                self.applyADBThumbnails(thumbnails, to: files, device: device)
             }
-            self?.adbThumbnailTask = nil
         }
+    }
+
+    private func nextADBThumbnailBatch(excluding attemptedIDs: Set<String>) -> [PhoneFileItem] {
+        var seen = attemptedIDs
+        let pending = (fileItems + cachedFileItemsByCategory.values.joined()).lazy.filter { item in
+            item.thumbnailData == nil &&
+            (item.mimeType.hasPrefix("image/") || item.mimeType.hasPrefix("video/"))
+        }
+        var batch: [PhoneFileItem] = []
+        for item in pending where seen.insert(item.id).inserted {
+            batch.append(item)
+            if batch.count == Self.adbThumbnailBatchSize { break }
+        }
+        return batch
+    }
+
+    private func generateADBThumbnails(for files: [PhoneFileItem], device: PhoneADBDevice) async -> [String: Data] {
+        let tasks = files.map { file in
+            (file.id, Task.detached { PhoneADBClient.generatedThumbnail(serial: device.serial, file: file) })
+        }
+        var thumbnails: [String: Data] = [:]
+        for (id, task) in tasks {
+            thumbnails[id] = await task.value
+        }
+        return thumbnails
+    }
+
+    private func applyADBThumbnails(_ thumbnails: [String: Data], to files: [PhoneFileItem], device: PhoneADBDevice) {
+        guard !thumbnails.isEmpty else { return }
+        if adbThumbnailCache.count + thumbnails.count > Self.maxCachedADBThumbnails {
+            adbThumbnailCache.removeAll()
+        }
+        for file in files {
+            if let data = thumbnails[file.id] {
+                adbThumbnailCache[adbThumbnailKey(for: file, device: device)] = data
+            }
+        }
+        for (category, items) in cachedFileItemsByCategory {
+            cachedFileItemsByCategory[category] = items.map { item in
+                thumbnails[item.id].map { item.withThumbnailData($0) } ?? item
+            }
+        }
+        refreshVisibleFileItems()
+    }
+
+    private func adbThumbnailKey(for file: PhoneFileItem, device: PhoneADBDevice) -> String {
+        "\(device.name)|\(file.id)|\(file.modifiedDate.timeIntervalSince1970)"
     }
 
     private func requestLocalFileURLViaADB(

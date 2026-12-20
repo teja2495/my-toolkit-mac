@@ -103,25 +103,45 @@ struct PhoneIntegrationSettingsView: View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
-                PhoneDeviceGlyph(isConnected: isBrowsingAvailable, isError: isConnectionError && !isBrowsingAvailable)
+            HStack(alignment: .center, spacing: 0) {
+                Button {
+                    guard isBrowsingAvailable else { return }
+                    isDeviceDrawerExpanded.toggle()
+                } label: {
+                    HStack(alignment: .center, spacing: 10) {
+                        PhoneDeviceGlyph(isConnected: isBrowsingAvailable, isError: isConnectionError && !isBrowsingAvailable)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(headerTitle)
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(headerTitle)
+                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.primary)
+                                    .truncationMode(.tail)
+                                if isBrowsingAvailable {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                        .rotationEffect(.degrees(isDeviceDrawerExpanded ? 180 : 0))
+                                        .accessibilityHidden(true)
+                                }
+                            }
 
-                    Text(headerSubtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(isConnectionError ? Color.orange : Color.secondary)
+                            Text(headerSubtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(isConnectionError ? Color.orange : Color.secondary)
+                                .truncationMode(.tail)
+                                .help(headerSubtitle)
+                        }
                         .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(headerSubtitle)
+
+                        Spacer(minLength: 12)
+                    }
+                    .padding(.leading, 12)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
                 }
-
-                Spacer(minLength: 12)
+                .buttonStyle(.plain)
+                .accessibilityValue(isDeviceDrawerVisible ? "Expanded" : "Collapsed")
 
                 HStack(spacing: 8) {
                     Button {
@@ -133,19 +153,6 @@ struct PhoneIntegrationSettingsView: View {
                     .help(bootstrapper.phoneClipboardSyncEnabled
                           ? "Mac clipboard is sent to your phone. Click to turn off."
                           : "Send your Mac clipboard to your phone automatically.")
-
-                    Button {
-                        isDeviceDrawerExpanded.toggle()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("Devices")
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .rotationEffect(.degrees(isDeviceDrawerExpanded ? 180 : 0))
-                        }
-                    }
-                    .buttonStyle(SettingsPillButtonStyle())
-                    .help(isDeviceDrawerExpanded ? "Hide devices" : "Show nearby and paired phones")
 
                     Button {
                         controller.refreshConnectionData(restartDiscovery: true)
@@ -172,17 +179,17 @@ struct PhoneIntegrationSettingsView: View {
                 }
                 .lineLimit(1)
                 .fixedSize()
+                .padding(.trailing, 12)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
 
-            if isDeviceDrawerExpanded {
+            if isDeviceDrawerVisible {
                 Rectangle()
                     .fill(Color.primary.opacity(0.07))
                     .frame(height: 1)
 
                 deviceDrawer
-                    .padding(14)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
             }
         }
         .background {
@@ -201,98 +208,138 @@ struct PhoneIntegrationSettingsView: View {
         .overlay(shape.strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
     }
 
+    /// The drawer can only be collapsed while a phone is connected.
+    private var isDeviceDrawerVisible: Bool {
+        !isBrowsingAvailable || isDeviceDrawerExpanded
+    }
+
     private var deviceDrawer: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 24) {
-                deviceColumn(title: "Nearby") {
+        VStack(alignment: .leading, spacing: 20) {
+            if !isBrowsingAvailable {
+                deviceSection(title: "Nearby") {
+                    if let adbName = nearbyADBDeviceName {
+                        deviceRow {
+                            Image(systemName: "cable.connector")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(adbName)
+                                    .font(.system(size: 13))
+                                Text("ADB")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .lineLimit(1)
+                            Spacer(minLength: 12)
+                            Button("Connect") {
+                                controller.connectViaADB()
+                            }
+                        }
+                    }
                     if controller.discoveredDevices.isEmpty {
-                        Text(isCurrentlyConnected
-                             ? "No other phones found on this network."
-                             : "No phones found. Open Toolkit on your Android phone and keep it on the same Wi‑Fi network.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if nearbyADBDeviceName == nil {
+                            Text("No phones found. Open Toolkit on your Android phone and keep it on the same Wi‑Fi network.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.vertical, 8)
+                        }
                     } else {
                         ForEach(controller.discoveredDevices) { device in
                             deviceRow {
                                 Image(systemName: "smartphone")
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 16)
+                                    .frame(width: 36)
                                 Text(availableDeviceLabel(for: device))
                                     .font(.system(size: 13))
                                     .lineLimit(1)
-                                Spacer(minLength: 8)
+                                Spacer(minLength: 12)
                                 Button(controller.isTrustedDiscoveredDevice(device) ? "Connect" : "Pair") {
                                     controller.pair(with: device)
                                 }
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                }
-
-                deviceColumn(title: "Paired") {
-                    if controller.trustedDevices.isEmpty {
-                        Text("No phones are paired yet.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(controller.trustedDevices) { device in
-                            deviceRow {
-                                Image(systemName: "checkmark.shield.fill")
-                                    .foregroundStyle(.green)
-                                    .frame(width: 16)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(device.name)
-                                        .font(.system(size: 13))
-                                        .lineLimit(1)
-                                    Text("Last seen \(device.lastSeenAt.formatted(date: .abbreviated, time: .shortened))")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 8)
-                                Button {
-                                    controller.removeTrustedDevice(id: device.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 24, height: 24)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("Remove paired phone")
-                                .accessibilityLabel("Remove \(device.name)")
-                            }
-                            if controller.canSyncPMVault(to: device) {
-                                pmVaultRow(for: device)
                             }
                         }
                     }
                 }
             }
 
-            if isCurrentlyConnected {
-                Button("Disconnect", role: .destructive) {
-                    controller.disconnect()
+            if !controller.trustedDevices.isEmpty {
+                deviceSection(title: isBrowsingAvailable ? nil : "Paired") {
+                    ForEach(controller.trustedDevices) { device in
+                        if device.id != controller.trustedDevices.first?.id {
+                            Divider()
+                        }
+                        pairedDeviceRow(for: device)
+                        if controller.canSyncPMVault(to: device) {
+                            pmVaultRow(for: device)
+                        }
+                    }
                 }
-                .controlSize(.small)
             }
         }
     }
 
-    private func deviceColumn<Content: View>(
-        title: String,
+    /// The ADB phone offered for reconnecting, unless the same phone is already listed from the network.
+    private var nearbyADBDeviceName: String? {
+        guard let name = controller.disconnectedADBDeviceName,
+              !controller.discoveredDevices.contains(where: { controller.trustedDeviceName(for: $0) == name })
+        else { return nil }
+        return name
+    }
+
+    private func deviceSection<Content: View>(
+        title: String?,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+            if let title {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
             content()
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func pairedDeviceRow(for device: PhoneTrustedDevice) -> some View {
+        // ADB has no pairing key, so without the network bridge it is matched by name.
+        let isConnected = isCurrentlyConnected
+            ? controller.isConnected(to: device)
+            : controller.adbDeviceName == device.name
+        return deviceRow {
+            Image(systemName: "checkmark.shield.fill")
+                .foregroundStyle(isConnected ? Color.green : Color.secondary)
+                .frame(width: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name)
+                    .font(.system(size: 13))
+                Text(isConnected
+                     ? (controller.adbDeviceName != nil ? "Connected via ADB" : "Connected")
+                     : "Last seen \(device.lastSeenAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 12)
+            if isConnected {
+                Button("Disconnect", role: .destructive) {
+                    controller.disconnectPhone()
+                }
+            }
+            Button {
+                controller.removeTrustedDevice(id: device.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Remove paired phone")
+            .accessibilityLabel("Remove \(device.name)")
+        }
     }
 
     private func pmVaultRow(for device: PhoneTrustedDevice) -> some View {
@@ -302,8 +349,8 @@ struct PhoneIntegrationSettingsView: View {
         return deviceRow {
             Image(systemName: "key.fill")
                 .foregroundStyle(.secondary)
-                .frame(width: 16)
-            VStack(alignment: .leading, spacing: 1) {
+                .frame(width: 36)
+            VStack(alignment: .leading, spacing: 2) {
                 Text("PM vault")
                     .font(.system(size: 13))
                 if isOn {
@@ -326,7 +373,6 @@ struct PhoneIntegrationSettingsView: View {
                 Button(isSyncing ? "Syncing…" : "Sync vault") {
                     controller.syncPMVault()
                 }
-                .controlSize(.small)
                 .disabled(!isConnected || isSyncing)
             }
             Toggle("PM vault", isOn: Binding(
@@ -343,12 +389,7 @@ struct PhoneIntegrationSettingsView: View {
         HStack(spacing: 10) {
             content()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.primary.opacity(0.045))
-        )
+        .padding(.vertical, 8)
     }
 
     // MARK: - Pairing
@@ -450,19 +491,19 @@ struct PhoneIntegrationSettingsView: View {
 
     private var headerSubtitle: String {
         if !isCurrentlyConnected, controller.adbDeviceName != nil {
-            return footerStatusMessage ?? "Connected over USB (ADB)"
+            return footerStatusMessage ?? "Connected via ADB"
         }
         switch controller.connectionState {
         case .connected:
             return footerStatusMessage ?? (controller.adbDeviceName != nil
-                ? "Connected on your local network · Files over ADB"
+                ? "Connected via ADB"
                 : "Connected on your local network")
         case .error(let message):
             return message
         case .pairing:
             return "Confirm the code on both devices to finish pairing."
         default:
-            let count = controller.discoveredDevices.count
+            let count = controller.discoveredDevices.count + (nearbyADBDeviceName == nil ? 0 : 1)
             if count == 0 {
                 return "Looking for phones on your network"
             }
@@ -591,14 +632,6 @@ struct PhoneIntegrationSettingsView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 340)
-            }
-
-            if !isBrowsingAvailable && !isDeviceDrawerExpanded {
-                Button("Show devices") {
-                    isDeviceDrawerExpanded = true
-                }
-                .controlSize(.small)
-                .padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity)

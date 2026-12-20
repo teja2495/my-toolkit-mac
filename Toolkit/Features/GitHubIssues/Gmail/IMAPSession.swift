@@ -129,6 +129,23 @@ nonisolated final class IMAPSession: @unchecked Sendable {
 
     private var lastExists: Int?
 
+    /// Waits on the inbox (IMAP IDLE), calling `onChange` once it's listening and then each time
+    /// mail arrives or leaves. Returns only by throwing: when the connection drops, when it's
+    /// closed, or after 9 quiet minutes (Gmail drops idle connections at about 10).
+    func idleOnInbox(onChange: @Sendable () async -> Void) async throws {
+        try await select("INBOX", force: true)
+        tagNumber += 1
+        try await socket.send("T\(tagNumber) IDLE\r\n")
+        try await waitForContinuation()
+        // Mail that came in before it was listening is caught by this first call.
+        await onChange()
+        while true {
+            let line = String(decoding: try await socket.readLine(timeout: 9 * 60), as: UTF8.self)
+            if line.hasPrefix("T\(tagNumber) ") { throw GmailError.connection("Gmail stopped listening.") }
+            if line.hasSuffix(" EXISTS") || line.hasSuffix(" EXPUNGE") { await onChange() }
+        }
+    }
+
     private func waitForContinuation() async throws {
         while true {
             let line = try await socket.readLine()
