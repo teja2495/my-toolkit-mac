@@ -44,16 +44,30 @@ final class PhoneBridgeStore {
         }
     }
 
-    func identityKeyData() -> Data? {
-        defaults.data(forKey: identityKeyKey)
+    /// Throws when the Keychain can't be read, so a locked Keychain never replaces the pairing identity.
+    func identityKeyData() throws -> Data? {
+        #if DEBUG
+        return defaults.data(forKey: identityKeyKey)
+        #else
+        if let data = try PhoneBridgeIdentityKeychain.data() {
+            defaults.removeObject(forKey: identityKeyKey)
+            return data
+        }
+        // Earlier versions kept the key in the preferences file. Moving it keeps paired phones paired.
+        guard let data = defaults.data(forKey: identityKeyKey) else { return nil }
+        try saveIdentityKeyData(data)
+        return data
+        #endif
     }
 
-    func saveIdentityKeyData(_ data: Data) {
+    func saveIdentityKeyData(_ data: Data) throws {
+        #if DEBUG
+        // Debug builds are signed ad hoc, so the Keychain would ask for the password after every build.
         defaults.set(data, forKey: identityKeyKey)
-    }
-
-    func removeIdentityKeyData() {
+        #else
+        try PhoneBridgeIdentityKeychain.save(data)
         defaults.removeObject(forKey: identityKeyKey)
+        #endif
     }
 }
 

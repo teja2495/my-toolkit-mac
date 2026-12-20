@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 enum PhoneBridgeProtocol {
-    static let version = 1
+    static let version = 2
     static let serviceType = "_tk-toolkit-phone._tcp"
 
     static let pairHello = "pair.hello"
@@ -20,6 +20,13 @@ enum PhoneBridgeProtocol {
     static let setClipboardResult = "clipboard.set.result"
     static let captureScreen = "screen.capture"
     static let captureScreenResult = "screen.capture.result"
+    static let vaultOffer = "vault.offer"
+    static let vaultRequest = "vault.request"
+    static let vaultChunk = "vault.chunk"
+    static let vaultSaved = "vault.saved"
+    static let vaultUnavailable = "vault.unavailable"
+    static let vaultSync = "vault.sync"
+    static let vaultRemove = "vault.remove"
 }
 
 struct PhoneTrustedDevice: Identifiable, Codable, Equatable {

@@ -9,16 +9,12 @@ final class PhoneBridgeCrypto {
     }
 
     func getOrCreateIdentityKey() throws -> P256.KeyAgreement.PrivateKey {
-        if let data = store.identityKeyData() {
-            do {
-                return try P256.KeyAgreement.PrivateKey(rawRepresentation: data)
-            } catch {
-                store.removeIdentityKeyData()
-            }
+        if let data = try store.identityKeyData(),
+           let key = try? P256.KeyAgreement.PrivateKey(rawRepresentation: data) {
+            return key
         }
         let key = P256.KeyAgreement.PrivateKey()
-        // TODO: Move this pairing identity back to Keychain with non-interactive access once the feature is finalized.
-        store.saveIdentityKeyData(key.rawRepresentation)
+        try store.saveIdentityKeyData(key.rawRepresentation)
         return key
     }
 
@@ -42,7 +38,7 @@ final class PhoneBridgeCrypto {
         return secret.hkdfDerivedSymmetricKey(
             using: SHA256.self,
             salt: salt,
-            sharedInfo: Data("tk-toolkit-phone-v1".utf8),
+            sharedInfo: Data("tk-toolkit-phone-v2".utf8),
             outputByteCount: 32
         )
     }

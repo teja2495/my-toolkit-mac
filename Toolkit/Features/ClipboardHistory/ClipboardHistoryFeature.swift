@@ -97,7 +97,8 @@ final class ClipboardHistoryFeature: AppFeature {
         guard let app else { return false }
         let bundleID = app.bundleIdentifier?.lowercased() ?? ""
         let name = app.localizedName?.lowercased() ?? ""
-        return bundleID.contains("enpass") || name.contains("enpass")
+        guard !PMCompatibility.product.isEmpty else { return bundleID.hasPrefix("in.sinew.") }
+        return bundleID.contains(PMCompatibility.namespace) || name.contains(PMCompatibility.namespace)
     }
 
     /// Multiple items are joined as text separated by a blank line; images are skipped in that case.

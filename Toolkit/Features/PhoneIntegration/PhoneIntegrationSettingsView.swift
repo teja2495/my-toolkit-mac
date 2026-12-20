@@ -265,6 +265,9 @@ struct PhoneIntegrationSettingsView: View {
                                 .help("Remove paired phone")
                                 .accessibilityLabel("Remove \(device.name)")
                             }
+                            if controller.canSyncPMVault(to: device) {
+                                pmVaultRow(for: device)
+                            }
                         }
                     }
                 }
@@ -290,6 +293,50 @@ struct PhoneIntegrationSettingsView: View {
             content()
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func pmVaultRow(for device: PhoneTrustedDevice) -> some View {
+        let isOn = controller.pmVaultPhoneKeys.contains(device.publicKeyBase64)
+        let isConnected = controller.isConnected(to: device)
+        let isSyncing = isConnected && controller.pmVaultStatus == .syncing
+        return deviceRow {
+            Image(systemName: "key.fill")
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("PM vault")
+                    .font(.system(size: 13))
+                if isOn {
+                    Group {
+                        if isConnected, controller.pmVaultStatus == .failed {
+                            Text("Couldn't sync")
+                        } else if let date = controller.pmVaultLastSynced(for: device) {
+                            Text("Synced \(date.formatted(date: .abbreviated, time: .shortened))")
+                        } else {
+                            Text("Not synced yet")
+                        }
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            if isOn {
+                Button(isSyncing ? "Syncing…" : "Sync vault") {
+                    controller.syncPMVault()
+                }
+                .controlSize(.small)
+                .disabled(!isConnected || isSyncing)
+            }
+            Toggle("PM vault", isOn: Binding(
+                get: { isOn },
+                set: { controller.setPMVaultSyncEnabled($0, for: device) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+        }
     }
 
     private func deviceRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {

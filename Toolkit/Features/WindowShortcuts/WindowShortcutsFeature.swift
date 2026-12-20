@@ -70,15 +70,15 @@ final class WindowShortcutsFeature: AppFeature {
     static let quitAppShortcutTitle = "Quit focused app"
     static let forceQuitAppShortcutSymbol = "⌥ ⇧ Q"
     static let forceQuitAppShortcutTitle = "Force quit focused app"
-    static let openEnpassShortcutSymbol = "⌥ E"
-    static let openEnpassShortcutTitle = "Open Enpass"
+    static let openPMShortcutSymbol = "⌥ E"
+    static let openPMShortcutTitle = "Open PM"
     static let emojiPickerShortcutSymbol = "⌃ E"
     static let emojiPickerShortcutTitle = "Open emoji picker"
     static let monitorBrightnessShortcutSymbol = "☀"
     static let monitorBrightnessShortcutTitle = "Change external monitor brightness"
     static let builtInBrightnessShortcutSymbol = "⌘ ☀"
     static let builtInBrightnessShortcutTitle = "Change laptop display brightness"
-    private static let enpassBundleIdentifier = "in.sinew.Enpass-Desktop"
+    private static let pmBundleIdentifier = "in.sinew.\(PMCompatibility.product)-Desktop"
 
     private var hotKeys: [HotKey] = []
     private let monitorBrightnessKeys = MonitorBrightnessKeys()
@@ -152,17 +152,17 @@ final class WindowShortcutsFeature: AppFeature {
         ) {
             hotKeys.append(forceQuitHotKey)
         }
-        if let enpassHotKey = HotKey(
+        if !PMCompatibility.product.isEmpty, let pmHotKey = HotKey(
             carbonKeyCode: kVK_ANSI_E,
             carbonModifiers: optionKey,
             onKeyDown: { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.openEnpass()
+                    self?.openPM()
                 }
             },
             onKeyUp: {}
         ) {
-            hotKeys.append(enpassHotKey)
+            hotKeys.append(pmHotKey)
         }
         if let emojiHotKey = HotKey(
             carbonKeyCode: kVK_ANSI_E,
@@ -245,9 +245,9 @@ final class WindowShortcutsFeature: AppFeature {
         }
     }
 
-    private func openEnpass() {
-        let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.enpassBundleIdentifier)
-            ?? URL(fileURLWithPath: "/Applications/Enpass.app")
+    private func openPM() {
+        let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.pmBundleIdentifier)
+            ?? URL(fileURLWithPath: "/Applications/\(PMCompatibility.product).app")
         guard FileManager.default.fileExists(atPath: appURL.path) else { return }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true

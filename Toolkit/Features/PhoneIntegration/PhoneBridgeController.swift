@@ -54,6 +54,10 @@ final class PhoneBridgeController: ObservableObject {
         }
     }
 
+    /// Pairing keys of the phones that get the encrypted PM vault.
+    @Published private(set) var pmVaultPhoneKeys: Set<String> = []
+
+    private let pmVaultSync = PhonePMVaultSync()
     private let store = PhoneBridgeStore()
     private let crypto = PhoneBridgeCrypto()
     private let queue = DispatchQueue(label: "com.tk.toolkit.phone-bridge", qos: .userInitiated)
@@ -67,6 +71,7 @@ final class PhoneBridgeController: ObservableObject {
                 latestMediaDownloadTimeout = nil
                 latestMediaCopyState = nil
                 failScreenCaptures(PhoneBridgeControllerError.connectionClosed)
+                pmVaultSync.disconnect()
             }
             updateClipboardMonitoringIfNeeded()
         }
@@ -108,6 +113,49 @@ final class PhoneBridgeController: ObservableObject {
 
     init() {
         trustedDevices = store.trustedDevices()
+        refreshPMVaultPhoneKeys()
+        pmVaultSync.onChange = { [weak self] in self?.objectWillChange.send() }
+    }
+
+    var pmVaultStatus: PhonePMVaultSync.Status { pmVaultSync.status }
+
+    func canSyncPMVault(to device: PhoneTrustedDevice) -> Bool {
+        PhonePMVaultSync.isPMInstalled && pmVaultSync.isSupported(publicKey: device.publicKeyBase64)
+    }
+
+    func pmVaultLastSynced(for device: PhoneTrustedDevice) -> Date? {
+        pmVaultSync.lastSynced(publicKey: device.publicKeyBase64)
+    }
+
+    func isConnected(to device: PhoneTrustedDevice) -> Bool {
+        guard case .connected = connectionState else { return false }
+        return activePairing?.remotePublicKeyBase64 == device.publicKeyBase64
+    }
+
+    func syncPMVault() {
+        Task { await pmVaultSync.sync() }
+    }
+
+    func setPMVaultSyncEnabled(_ isEnabled: Bool, for device: PhoneTrustedDevice) {
+        guard !isEnabled || shouldAutoApproveTrustedDevice(deviceId: device.id, remotePublicKeyBase64: device.publicKeyBase64) else { return }
+        pmVaultSync.setEnabled(isEnabled, publicKey: device.publicKeyBase64)
+        refreshPMVaultPhoneKeys()
+        if case .connected = connectionState, let activePairing,
+           activePairing.remotePublicKeyBase64 == device.publicKeyBase64 {
+            startPMVaultSync(pairing: activePairing)
+        }
+    }
+
+    private func refreshPMVaultPhoneKeys() {
+        pmVaultPhoneKeys = Set(trustedDevices.map(\.publicKeyBase64).filter(pmVaultSync.isEnabled))
+    }
+
+    /// Only for a phone that proved it holds its pairing key, so never before `pair.complete`.
+    private func startPMVaultSync(pairing: ActivePairing) {
+        pmVaultSync.connect(connectionID: pairing.id, publicKey: pairing.remotePublicKeyBase64) { [weak self] payload in
+            guard let self, self.activePairing?.id == pairing.id else { return }
+            self.sendEncrypted(payload, pairing: pairing)
+        }
     }
 
     func start() {
@@ -284,11 +332,23 @@ final class PhoneBridgeController: ObservableObject {
                 }
             }
         }
+        Task { @MainActor [weak self, weak connection] in
+            try? await Task.sleep(for: .seconds(90))
+            guard let self, let connection else { return }
+            if self.connectingConnection === connection {
+                self.failConnectionAttempt(connection, serviceName: device.name, error: PhoneBridgeControllerError.connectionClosed)
+            } else if let pairing = self.activePairing, pairing.connection === connection, pairing.session.state != .connected {
+                self.disconnect()
+            }
+        }
         connection.start(queue: queue)
     }
 
     func approvePendingPairing() {
-        guard let activePairing else { return }
+        guard let activePairing, pendingPairing?.id == activePairing.id, activePairing.session.approve() else { return }
+        // Re-pairing after either side forgot trust must never restore an old vault grant.
+        pmVaultSync.setEnabled(false, publicKey: activePairing.remotePublicKeyBase64)
+        refreshPMVaultPhoneKeys()
         sendEncrypted(
             ["type": PhoneBridgeProtocol.pairDecision, "approved": true],
             pairing: activePairing
@@ -299,7 +359,7 @@ final class PhoneBridgeController: ObservableObject {
     }
 
     func rejectPendingPairing() {
-        guard let activePairing else { return }
+        guard let activePairing, pendingPairing?.id == activePairing.id else { return }
         sendEncrypted(
             ["type": PhoneBridgeProtocol.pairDecision, "approved": false],
             pairing: activePairing
@@ -313,6 +373,10 @@ final class PhoneBridgeController: ObservableObject {
     }
 
     func removeTrustedDevice(id: String) {
+        trustedDevices.filter { $0.id == id }.forEach {
+            setPMVaultSyncEnabled(false, for: $0)
+            pmVaultSync.setSupported(false, publicKey: $0.publicKeyBase64)
+        }
         store.removeTrustedDevice(id: id)
         trustedDevices = store.trustedDevices()
         reconnectingServiceNames.removeAll()
@@ -548,8 +612,10 @@ final class PhoneBridgeController: ObservableObject {
         do {
             let identity = try crypto.getOrCreateIdentityKey()
             let publicKey = crypto.publicKeyBase64(identity.publicKey)
+            let challenge = UUID().uuidString
             let payload: [String: Any] = [
                 "type": PhoneBridgeProtocol.pairHello,
+                "challenge": challenge,
                 "protocolVersion": PhoneBridgeProtocol.version,
                 "deviceId": store.deviceId(),
                 "deviceName": Host.current().localizedName ?? "Mac",
@@ -562,6 +628,7 @@ final class PhoneBridgeController: ObservableObject {
             receivePairChallenge(
                 connection: connection,
                 identity: identity,
+                challenge: challenge,
                 localPublicKeyBase64: publicKey,
                 discoveredServiceName: device.name
             )
@@ -582,10 +649,11 @@ final class PhoneBridgeController: ObservableObject {
     private func receivePairChallenge(
         connection: NWConnection,
         identity: P256.KeyAgreement.PrivateKey,
+        challenge: String,
         localPublicKeyBase64: String,
         discoveredServiceName: String
     ) {
-        receiveFrame(connection: connection) { [weak self] result in
+        receiveFrame(connection: connection, limit: 16 * 1024) { [weak self] result in
             guard let self else { return }
             Task { @MainActor in
                 guard self.connectingConnection === connection else { return }
@@ -593,19 +661,28 @@ final class PhoneBridgeController: ObservableObject {
                     let data = try result.get()
                     let json = try Self.jsonObject(from: data)
                     guard json["type"] as? String == PhoneBridgeProtocol.pairChallenge,
+                          json["protocolVersion"] as? Int == PhoneBridgeProtocol.version,
+                          json["challenge"] as? String == challenge,
                           let remotePublicKeyBase64 = json["publicKey"] as? String,
                           let saltBase64 = json["salt"] as? String,
-                          let salt = Data(base64Encoded: saltBase64),
-                          let deviceId = json["deviceId"] as? String else {
+                          let salt = Data(base64Encoded: saltBase64), salt.count == 32,
+                          let deviceId = json["deviceId"] as? String, UUID(uuidString: deviceId) != nil,
+                          remotePublicKeyBase64.count <= 256,
+                          !self.trustedDevices.contains(where: {
+                              ($0.id == deviceId) != ($0.publicKeyBase64 == remotePublicKeyBase64)
+                          }) else {
                         throw PhoneBridgeControllerError.invalidPairingResponse
                     }
                     let deviceName = json["deviceName"] as? String ?? "Android Phone"
                     self.logger.debug("Received pair.challenge from deviceId=\(deviceId, privacy: .public) name=\(deviceName, privacy: .public)")
                     let remotePublicKey = try self.crypto.publicKey(fromBase64: remotePublicKeyBase64)
+                    guard self.crypto.publicKeyBase64(remotePublicKey) == remotePublicKeyBase64,
+                          deviceName.utf8.count <= 256 else { throw PhoneBridgeControllerError.invalidPairingResponse }
+                    let context = "\(challenge):\(self.store.deviceId()):\(deviceId)"
                     let sessionKey = try self.crypto.deriveSessionKey(
                         localPrivateKey: identity,
                         remotePublicKey: remotePublicKey,
-                        salt: salt
+                        salt: salt + Data(context.utf8)
                     )
                     let code = self.crypto.verificationCode(
                         localPublicKeyBase64: localPublicKeyBase64,
@@ -615,6 +692,7 @@ final class PhoneBridgeController: ObservableObject {
                         id: UUID().uuidString,
                         connection: connection,
                         sessionKey: sessionKey,
+                        session: BridgeSession(),
                         deviceId: deviceId,
                         deviceName: deviceName,
                         remotePublicKeyBase64: remotePublicKeyBase64,
@@ -628,6 +706,7 @@ final class PhoneBridgeController: ObservableObject {
                         deviceId: deviceId,
                         remotePublicKeyBase64: remotePublicKeyBase64
                     ) {
+                        guard pairing.session.approve() else { return }
                         self.logger.debug("Auto-approving trusted deviceId=\(deviceId, privacy: .public)")
                         self.pendingPairing = nil
                         self.sendEncrypted(
@@ -659,6 +738,7 @@ final class PhoneBridgeController: ObservableObject {
                     let encrypted = try result.get()
                     let decrypted = try self.crypto.decrypt(encrypted, key: pairing.sessionKey)
                     let json = try Self.jsonObject(from: decrypted)
+                    guard pairing.session.receive(json) else { throw PhoneBridgeControllerError.invalidPairingResponse }
                     let messageType = json["type"] as? String
                     if messageType == PhoneBridgeProtocol.pairComplete {
                         self.logger.debug("Received pair.complete from deviceId=\(pairing.deviceId, privacy: .public)")
@@ -682,6 +762,16 @@ final class PhoneBridgeController: ObservableObject {
                         self.restartADBMonitoring()
                         self.refreshFiles()
                         self.processQueuedOutgoingShareFilesIfPossible()
+                        self.pmVaultSync.setSupported(
+                            json["\(PMCompatibility.namespace)Vault"] as? Bool == true, publicKey: pairing.remotePublicKeyBase64
+                        )
+                        self.startPMVaultSync(pairing: pairing)
+                    } else if messageType == PhoneBridgeProtocol.vaultRequest {
+                        self.pmVaultSync.handleRequest(json, connectionID: pairing.id)
+                    } else if messageType == PhoneBridgeProtocol.vaultSaved {
+                        self.pmVaultSync.handleSaved(json, connectionID: pairing.id)
+                    } else if messageType == PhoneBridgeProtocol.vaultSync {
+                        self.syncPMVault()
                     } else if messageType == PhoneBridgeProtocol.listFilesResult {
                         let count = (json["files"] as? [[String: Any]] ?? []).count
                         self.logger.debug("Received files.list.result from deviceId=\(pairing.deviceId, privacy: .public) count=\(count)")
@@ -749,10 +839,16 @@ final class PhoneBridgeController: ObservableObject {
             if let type = payload["type"] as? String {
                 logger.debug("Sending encrypted message type=\(type, privacy: .public) to deviceId=\(pairing.deviceId, privacy: .public)")
             }
-            let jsonData = try JSONSerialization.data(withJSONObject: payload)
+            guard activePairing?.id == pairing.id,
+                  pairing.session.state == .connected || payload["type"] as? String == PhoneBridgeProtocol.pairDecision else { return }
+            var frame = payload
+            frame["_frame"] = pairing.session.outgoing()
+            let jsonData = try JSONSerialization.data(withJSONObject: frame)
             let encrypted = try crypto.encrypt(jsonData, key: pairing.sessionKey)
+            guard encrypted.count <= 2 * 1024 * 1024 else { throw PhoneBridgeControllerError.invalidFrameSize }
             sendFrame(data: encrypted, connection: pairing.connection)
         } catch {
+            pairing.connection.cancel()
             logger.error("Failed to send encrypted message to deviceId=\(pairing.deviceId, privacy: .public): \(error.localizedDescription, privacy: .public)")
             connectionState = .error(error.localizedDescription)
             transferStatusMessage = error.localizedDescription
@@ -805,11 +901,23 @@ final class PhoneBridgeController: ObservableObject {
         syncCurrentClipboardIfPossible(force: false)
     }
 
+    /// How password managers mark a copy, so clipboard histories leave it out.
+    private static let concealedClipboardType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    private static let sensitiveClipboardTypes: Set<NSPasteboard.PasteboardType> = [
+        concealedClipboardType,
+        .init("org.nspasteboard.TransientType"),
+        .init("com.agilebits.onepassword")
+    ]
+
     private func syncCurrentClipboardIfPossible(force: Bool) {
         guard isClipboardSyncEnabled else { return }
         guard let activePairing else { return }
-        guard let clipboardText = NSPasteboard.general.string(forType: .string) else { return }
-        guard !clipboardText.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        // Passwords stay on this Mac: whoever copied one clears it here, but nothing would on the phone.
+        let change = pasteboard.changeCount
+        guard Self.sensitiveClipboardTypes.isDisjoint(with: pasteboard.types ?? []) else { return }
+        guard let clipboardText = pasteboard.string(forType: .string) else { return }
+        guard pasteboard.changeCount == change, !clipboardText.isEmpty else { return }
         if !force, clipboardText == lastSyncedClipboardText {
             return
         }
@@ -837,6 +945,15 @@ final class PhoneBridgeController: ObservableObject {
             return
         }
 
+        guard json["sensitive"] as? Bool != true else {
+            sendEncrypted([
+                "type": PhoneBridgeProtocol.setClipboardResult,
+                "requestId": requestID,
+                "success": false,
+                "message": "Sensitive clipboard content blocked."
+            ], pairing: pairing)
+            return
+        }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         let didWrite = pasteboard.setString(text, forType: .string)
@@ -873,6 +990,7 @@ final class PhoneBridgeController: ObservableObject {
 
     private func receiveFrame(
         connection: NWConnection,
+        limit: UInt32 = 2 * 1024 * 1024,
         completion: @escaping (Result<Data, Error>) -> Void
     ) {
         connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { header, _, _, error in
@@ -884,8 +1002,8 @@ final class PhoneBridgeController: ObservableObject {
                 completion(.failure(PhoneBridgeControllerError.connectionClosed))
                 return
             }
-            let size = header.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
-            guard size > 0, size <= 2 * 1024 * 1024 else {
+            let size = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
+            guard size > 0, size <= limit else {
                 completion(.failure(PhoneBridgeControllerError.invalidFrameSize))
                 return
             }
@@ -2051,6 +2169,7 @@ private struct ActivePairing {
     let id: String
     let connection: NWConnection
     let sessionKey: SymmetricKey
+    let session: BridgeSession
     let deviceId: String
     let deviceName: String
     let remotePublicKeyBase64: String

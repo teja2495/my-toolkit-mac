@@ -14,7 +14,7 @@ struct WindowShortcutsSettingsView: View {
     var body: some View {
         SettingsPage(
             title: "Keyboard Shortcuts",
-            subtitle: "Global shortcuts that snap the focused window of any app restart, quit or force quit the focused app, put the computer to sleep, open Enpass, or change display brightness.",
+            subtitle: "Global shortcuts that snap the focused window of any app restart, quit or force quit the focused app, put the computer to sleep, open PM, or change display brightness.",
             systemImage: "command",
             isActive: feature?.isEnabled
         ) {
@@ -65,8 +65,8 @@ struct WindowShortcutsSettingsView: View {
                             ShortcutBadge(symbol: WindowShortcutsFeature.emojiPickerShortcutSymbol)
                         }
                         SettingsCardDivider()
-                        SettingsRow(WindowShortcutsFeature.openEnpassShortcutTitle) {
-                            ShortcutBadge(symbol: WindowShortcutsFeature.openEnpassShortcutSymbol)
+                        SettingsRow(WindowShortcutsFeature.openPMShortcutTitle) {
+                            ShortcutBadge(symbol: WindowShortcutsFeature.openPMShortcutSymbol)
                         }
                         SettingsCardDivider()
                         SettingsRow(

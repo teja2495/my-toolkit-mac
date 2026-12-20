@@ -35,3 +35,6 @@ fabric.properties
 
 # Local TCC permission dumps (contain signing identity)
 kTCC*.bin
+
+# Local PM product name for vault compatibility
+PMProduct.local.txt
