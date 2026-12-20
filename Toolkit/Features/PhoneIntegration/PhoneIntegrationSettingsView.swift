@@ -8,8 +8,7 @@ struct PhoneIntegrationSettingsView: View {
     @ObservedObject private var controller: PhoneBridgeController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var categoryTabNamespace
-    @State private var isDeviceDrawerExpanded = true
-    @State private var lastAutoCollapseConnectionState: Bool?
+    @State private var isDeviceDrawerExpanded: Bool
     @State private var isTargetedByFileDrop = false
     @State private var isDraggingPhoneFileOut = false
     @State private var hoveredFileID: String?
@@ -31,7 +30,9 @@ struct PhoneIntegrationSettingsView: View {
 
     init(bootstrapper: AppBootstrapper) {
         self.bootstrapper = bootstrapper
-        _controller = ObservedObject(wrappedValue: bootstrapper.phoneIntegrationController())
+        let controller = bootstrapper.phoneIntegrationController()
+        _controller = ObservedObject(wrappedValue: controller)
+        _isDeviceDrawerExpanded = State(initialValue: !Self.isBrowsingAvailable(controller))
     }
 
     var body: some View {
@@ -71,11 +72,10 @@ struct PhoneIntegrationSettingsView: View {
         )
         .onAppear {
             installDragResetMonitorsIfNeeded()
-            syncDeviceDrawerExpansion(forceInitial: true)
             controller.refreshConnectionData()
         }
-        .onChange(of: isCurrentlyConnected) {
-            syncDeviceDrawerExpansion(forceInitial: false)
+        .onChange(of: isBrowsingAvailable) {
+            isDeviceDrawerExpanded = !isBrowsingAvailable
         }
         .onDisappear {
             removeDragResetMonitors()
@@ -135,9 +135,7 @@ struct PhoneIntegrationSettingsView: View {
                           : "Send your Mac clipboard to your phone automatically.")
 
                     Button {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            isDeviceDrawerExpanded.toggle()
-                        }
+                        isDeviceDrawerExpanded.toggle()
                     } label: {
                         HStack(spacing: 5) {
                             Text("Devices")
@@ -148,7 +146,32 @@ struct PhoneIntegrationSettingsView: View {
                     }
                     .buttonStyle(SettingsPillButtonStyle())
                     .help(isDeviceDrawerExpanded ? "Hide devices" : "Show nearby and paired phones")
+
+                    Button {
+                        controller.refreshConnectionData(restartDiscovery: true)
+                        controller.refreshFiles()
+                    } label: {
+                        // Hidden text keeps the pill the same height as its neighbors.
+                        Text(" ")
+                            .frame(width: 14)
+                            .overlay {
+                                if controller.isLoadingFiles {
+                                    ProgressView()
+                                        .progressViewStyle(.circular)
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                            }
+                    }
+                    .buttonStyle(SettingsPillButtonStyle())
+                    .disabled(controller.isLoadingFiles)
+                    .help(controller.isLoadingFiles ? "Refreshing files…" : "Refresh devices and files")
+                    .accessibilityLabel("Refresh")
+                    .accessibilityValue(controller.isLoadingFiles ? "Refreshing" : "")
                 }
+                .lineLimit(1)
+                .fixedSize()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -160,7 +183,6 @@ struct PhoneIntegrationSettingsView: View {
 
                 deviceDrawer
                     .padding(14)
-                    .transition(.opacity)
             }
         }
         .background {
@@ -177,7 +199,6 @@ struct PhoneIntegrationSettingsView: View {
         }
         .clipShape(shape)
         .overlay(shape.strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
-        .animation(.easeInOut(duration: 0.3), value: isBrowsingAvailable)
     }
 
     private var deviceDrawer: some View {
@@ -249,22 +270,11 @@ struct PhoneIntegrationSettingsView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    controller.refreshConnectionData(restartDiscovery: true)
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+            if isCurrentlyConnected {
+                Button("Disconnect", role: .destructive) {
+                    controller.disconnect()
                 }
                 .controlSize(.small)
-
-                if isCurrentlyConnected {
-                    Button("Disconnect", role: .destructive) {
-                        controller.disconnect()
-                    }
-                    .controlSize(.small)
-                }
-
-                Spacer()
             }
         }
     }
@@ -349,15 +359,23 @@ struct PhoneIntegrationSettingsView: View {
     // MARK: - Header state
 
     private var isCurrentlyConnected: Bool {
+        Self.isConnected(controller)
+    }
+
+    private static func isConnected(_ controller: PhoneBridgeController) -> Bool {
         if case .connected = controller.connectionState {
             return true
         }
         return false
     }
 
+    private static func isBrowsingAvailable(_ controller: PhoneBridgeController) -> Bool {
+        isConnected(controller) || controller.adbDeviceName != nil
+    }
+
     /// True when files can be browsed, over the network bridge or over ADB.
     private var isBrowsingAvailable: Bool {
-        isCurrentlyConnected || controller.adbDeviceName != nil
+        Self.isBrowsingAvailable(controller)
     }
 
     private var isConnectionError: Bool {
@@ -412,18 +430,6 @@ struct PhoneIntegrationSettingsView: View {
         return message
     }
 
-    private func syncDeviceDrawerExpansion(forceInitial: Bool) {
-        let connected = isCurrentlyConnected
-        if forceInitial {
-            guard lastAutoCollapseConnectionState == nil else { return }
-        } else if lastAutoCollapseConnectionState == connected {
-            return
-        }
-
-        isDeviceDrawerExpanded = !connected
-        lastAutoCollapseConnectionState = connected
-    }
-
     // MARK: - Library
 
     private var libraryToolbar: some View {
@@ -431,29 +437,6 @@ struct PhoneIntegrationSettingsView: View {
             categoryTabs
 
             Spacer(minLength: 0)
-
-            Button {
-                controller.refreshFiles()
-            } label: {
-                Group {
-                    if controller.isLoadingFiles {
-                        ProgressView()
-                            .progressViewStyle(.circular)
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                }
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: Circle())
-            .disabled(controller.isLoadingFiles)
-            .help(controller.isLoadingFiles ? "Refreshing files…" : "Refresh files")
-            .accessibilityLabel("Refresh files")
-            .accessibilityValue(controller.isLoadingFiles ? "Refreshing" : "")
         }
     }
 
@@ -565,9 +548,7 @@ struct PhoneIntegrationSettingsView: View {
 
             if !isBrowsingAvailable && !isDeviceDrawerExpanded {
                 Button("Show devices") {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        isDeviceDrawerExpanded = true
-                    }
+                    isDeviceDrawerExpanded = true
                 }
                 .controlSize(.small)
                 .padding(.top, 2)
@@ -1229,11 +1210,10 @@ private struct PhoneFileDayGroup: Identifiable {
     let files: [PhoneFileItem]
 }
 
-/// Phone badge for the page header. When connected, a ring pulses outward to show the live link.
+/// Phone badge for the page header.
 private struct PhoneDeviceGlyph: View {
     let isConnected: Bool
     let isError: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var tint: Color {
         if isConnected { return .green }
@@ -1243,11 +1223,6 @@ private struct PhoneDeviceGlyph: View {
 
     var body: some View {
         ZStack {
-            if isConnected && !reduceMotion {
-                PhonePulseRing()
-                    .frame(width: 44, height: 44)
-            }
-
             Circle()
                 .fill(tint.opacity(isConnected ? 0.18 : 0.1))
                 .frame(width: 32, height: 32)
@@ -1258,59 +1233,5 @@ private struct PhoneDeviceGlyph: View {
         }
         .frame(width: 36, height: 36)
         .accessibilityHidden(true)
-    }
-}
-
-/// The pulsing ring, as a Core Animation layer: a repeating SwiftUI animation re-renders the whole
-/// window on every frame, which kept the app at 20% CPU while Settings was open.
-private struct PhonePulseRing: NSViewRepresentable {
-    func makeNSView(context: Context) -> RingView { RingView() }
-    func updateNSView(_ view: RingView, context: Context) {}
-
-    final class RingView: NSView {
-        private let ring = CAShapeLayer()
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            ring.bounds = CGRect(x: 0, y: 0, width: 32, height: 32)
-            ring.path = CGPath(ellipseIn: ring.bounds, transform: nil)
-            ring.fillColor = nil
-            ring.strokeColor = NSColor.systemGreen.withAlphaComponent(0.45).cgColor
-            ring.lineWidth = 1.5
-            ring.opacity = 0
-            layer?.addSublayer(ring)
-        }
-
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func layout() {
-            super.layout()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            ring.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            CATransaction.commit()
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            ring.removeAllAnimations()
-            guard window != nil else { return }
-            let scale = CABasicAnimation(keyPath: "transform.scale")
-            scale.fromValue = 1
-            scale.toValue = 1.3
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 0.9
-            fade.toValue = 0
-            let pulse = CAAnimationGroup()
-            pulse.animations = [scale, fade]
-            pulse.duration = 2.2
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            pulse.repeatCount = .infinity
-            pulse.isRemovedOnCompletion = false
-            ring.add(pulse, forKey: "pulse")
-        }
     }
 }

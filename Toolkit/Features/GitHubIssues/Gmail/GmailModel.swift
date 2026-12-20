@@ -5,8 +5,9 @@ import Foundation
 /// The Gmail side of the issues window. Like the GitHub side, it loads only when shown
 /// (at most once a minute) or when you refresh; nothing polls.
 ///
-/// Opened conversations are kept in memory, so going back to one shows it at once without
-/// asking Gmail again. It's fetched again only when its latest message has changed.
+/// Opened conversations are kept in memory, so going back to one shows it at once. Gmail is
+/// still asked behind it for messages that aren't here yet, as the inbox list can't tell:
+/// it leaves out replies you sent from elsewhere.
 @MainActor
 final class GmailModel: ObservableObject {
     static let addressKey = "gmail.address"
@@ -66,8 +67,6 @@ final class GmailModel: ObservableObject {
 
     private struct CachedThread: Codable {
         var thread: GmailThread
-        /// The list's date for the thread when it was fetched; a newer one means new mail.
-        var summaryDate: Date?
     }
 
     private static let cacheLimit = 60
@@ -78,7 +77,7 @@ final class GmailModel: ObservableObject {
     private var pages: [UInt64: (key: String, html: String)] = [:]
 
     private func store(_ thread: GmailThread) {
-        cache[thread.id] = CachedThread(thread: thread, summaryDate: summary(thread.id)?.date)
+        cache[thread.id] = CachedThread(thread: thread)
         cacheOrder.removeAll { $0 == thread.id }
         cacheOrder.append(thread.id)
         while cacheOrder.count > Self.cacheLimit {
@@ -160,10 +159,24 @@ final class GmailModel: ObservableObject {
         }
     }
 
-    /// Whether the cached copy still matches the list: same latest message, nothing unread.
-    private func isFresh(_ cached: CachedThread) -> Bool {
-        guard let summary = summary(cached.thread.id) else { return true }
-        return !summary.isUnread && summary.date == cached.summaryDate
+    /// Replies shown before Gmail has filed them, by their made-up local id.
+    private var localReplies: Set<UInt64> = []
+
+    /// `fetched` plus any just-sent reply Gmail hasn't filed yet, so a refresh doesn't drop it.
+    private func keepingLocalReplies(_ fetched: GmailThread) -> GmailThread {
+        let filed = Set(fetched.messages.compactMap(\.messageID))
+        let waiting = (cache[fetched.id]?.thread.messages ?? []).filter { message in
+            localReplies.contains(message.id) && !(message.messageID.map(filed.contains) ?? false)
+        }
+        var thread = fetched
+        thread.messages += waiting
+        return thread
+    }
+
+    /// Whether the list shows a message that `thread` doesn't have yet.
+    private func isMissingLatest(_ thread: GmailThread) -> Bool {
+        guard let latest = summary(thread.id)?.latestMessageID else { return false }
+        return !thread.messages.contains { $0.id == latest }
     }
 
     /// The conversation's page and a key that changes only when its messages do.
@@ -261,10 +274,8 @@ final class GmailModel: ObservableObject {
                 // Archive is loaded behind the inbox (once, then with refreshes while it's open),
                 // so opening the section is instant.
                 if showsArchived || archivedRefreshed == nil { loadArchived() }
-                // The open conversation is fetched again only if it has new mail.
-                if case .loaded(let thread) = detail, let cached = cache[thread.id], !isFresh(cached) {
-                    reloadDetail(quietly: true)
-                }
+                // The open conversation is checked too; only new messages are downloaded.
+                if case .loaded = detail { reloadDetail(quietly: true) }
             } catch is CancellationError {
                 return
             } catch {
@@ -306,6 +317,8 @@ final class GmailModel: ObservableObject {
 
     /// The thread being loaded or shown, so asking for it again doesn't start another load.
     private var detailID: UInt64?
+    /// Counts label changes, so a fetch that started before one isn't shown over it.
+    private var labelChanges = 0
 
     private func loadDetail(quietly: Bool = false, force: Bool = false) {
         guard let id = selection else {
@@ -319,13 +332,12 @@ final class GmailModel: ObservableObject {
 
         var quietly = quietly
         if !force, let cached = cache[id] {
-            // Shown straight away; fetched again (behind it) only if it has new mail.
+            // Shown straight away, then checked for new messages behind it.
             detailTask?.cancel()
             detailID = id
             detail = .loaded(cached.thread)
             cacheOrder.removeAll { $0 == id }
             cacheOrder.append(id)
-            if isFresh(cached) { return }
             quietly = true
         }
 
@@ -334,15 +346,25 @@ final class GmailModel: ObservableObject {
         if !quietly { detail = .loading }
         detailTask = Task {
             do {
-                // Only messages that aren't saved yet are downloaded.
-                let known = cache[id]?.thread.messages ?? []
-                let thread = try await currentClient().thread(id, known: known)
-                guard !Task.isCancelled else { return }
-                store(thread)
+                // New mail can reach the inbox a few seconds before the conversation, so it's
+                // asked for again until the message the list shows is here.
+                var retryDelays = [2.0, 3.0, 5.0]
+                while true {
+                    // Only messages that aren't saved yet are downloaded.
+                    let known = cache[id]?.thread.messages ?? []
+                    let changes = labelChanges
+                    let fetched = try await currentClient().thread(id, rescan: true, known: known)
+                    guard !Task.isCancelled else { return }
+                    if changes != labelChanges { continue }
+                    let thread = keepingLocalReplies(fetched)
+                    store(thread)
+                    guard selection == id else { return }
+                    detail = .loaded(thread)
+                    guard isMissingLatest(thread), !retryDelays.isEmpty else { break }
+                    try await Task.sleep(for: .seconds(retryDelays.removeFirst()))
+                }
                 // Opening it marked it read.
                 setUnread(false, on: id)
-                guard selection == id else { return }
-                detail = .loaded(thread)
             } catch {
                 guard !Task.isCancelled, selection == id, !quietly else { return }
                 detailID = nil
@@ -392,11 +414,7 @@ final class GmailModel: ObservableObject {
         if let index = archived.firstIndex(where: { $0.id == id }), archived[index].isUnread != isUnread {
             archived[index].isUnread = isUnread
         }
-        // The cached copy now matches the list again.
-        if cache[id] != nil {
-            cache[id]?.summaryDate = summary(id)?.date
-            scheduleSave()
-        }
+        scheduleSave()
     }
 
     // MARK: Actions
@@ -533,16 +551,17 @@ final class GmailModel: ObservableObject {
             labels: thread.labels,
             wasUnread: false
         )
+        localReplies.insert(sent.id)
         var updated = (cache[thread.id]?.thread) ?? thread
         updated.messages.append(sent)
         store(updated)
         if selection == thread.id { detail = .loaded(updated) }
-        confirmSent(sentID, in: thread.id, previousCount: thread.messages.count)
+        confirmSent(sentID, localID: sent.id, in: thread.id, previousCount: thread.messages.count)
     }
 
     /// Swaps the locally shown reply for Gmail's copy once it's in the thread, checking a few
     /// times. If it never shows up, the local copy stays.
-    private func confirmSent(_ messageID: String, in threadID: UInt64, previousCount: Int) {
+    private func confirmSent(_ messageID: String, localID: UInt64, in threadID: UInt64, previousCount: Int) {
         Task {
             for delay in [2.0, 3.0, 5.0, 10.0] {
                 try? await Task.sleep(for: .seconds(delay))
@@ -554,14 +573,17 @@ final class GmailModel: ObservableObject {
                 let arrived = fetched.messages.contains { $0.messageID == messageID }
                     || fetched.messages.count > previousCount
                 guard arrived else { continue }
-                store(fetched)
-                if selection == threadID { detail = .loaded(fetched) }
+                localReplies.remove(localID)
+                let thread = keepingLocalReplies(fetched)
+                store(thread)
+                if selection == threadID { detail = .loaded(thread) }
                 return
             }
         }
     }
 
     private func updateLabels(_ threadID: UInt64, _ change: (inout [String]) -> Void) {
+        labelChanges += 1
         if let index = threads.firstIndex(where: { $0.id == threadID }) { change(&threads[index].labels) }
         if let index = archived.firstIndex(where: { $0.id == threadID }) { change(&archived[index].labels) }
         if var cached = cache[threadID] {
@@ -593,6 +615,7 @@ final class GmailModel: ObservableObject {
         diskLoadedFor = nil
         cache = [:]
         cacheOrder = []
+        localReplies = []
         pages = [:]
         detailID = nil
         selection = nil

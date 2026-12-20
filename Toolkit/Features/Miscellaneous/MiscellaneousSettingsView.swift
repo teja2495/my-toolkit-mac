@@ -37,6 +37,12 @@ struct MiscellaneousSettingsView: View {
         bootstrapper.availableFeatures.first(where: { $0.id == "stay-awake-lid-closed" })
     }
 
+    /// Runs on the monitor connection owned by the keyboard shortcuts feature.
+    private var canSetMonitorBrightness: Bool {
+        bootstrapper.accessibilityPermissionManager.isTrusted
+            && bootstrapper.availableFeatures.contains { $0.id == "window-shortcuts" && $0.isEnabled }
+    }
+
     var body: some View {
         SettingsPage(
             title: "Miscellaneous",
@@ -260,6 +266,20 @@ struct MiscellaneousSettingsView: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                         }
+                    }
+
+                    if stayAwakeLidClosedFeature != nil {
+                        SettingsCardDivider()
+                    }
+
+                    SettingsRow(
+                        "Set monitor brightness on connect",
+                        description: "Sets it once from the room light each time a monitor is connected. Needs the lid open."
+                    ) {
+                        Toggle("", isOn: $bootstrapper.monitorAutoBrightnessEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .disabled(!canSetMonitorBrightness)
                     }
                 }
             }

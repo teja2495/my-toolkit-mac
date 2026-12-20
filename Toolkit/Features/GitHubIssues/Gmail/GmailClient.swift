@@ -11,6 +11,8 @@ nonisolated struct GmailThreadSummary: Identifiable, Hashable, Sendable, Codable
     /// Every label on the thread's messages, Gmail's own (like `\Inbox`) included.
     var labels: [String]
     var messageCount: Int
+    /// The newest listed message (X-GM-MSGID), to tell whether a fetched thread has it yet.
+    var latestMessageID: UInt64?
 
     /// The thread in Gmail on the web.
     var webURL: URL {
@@ -641,7 +643,8 @@ actor GmailClient {
                 date: date,
                 isUnread: !fields.flags.contains("\\seen"),
                 labels: fields.labels,
-                messageCount: 1
+                messageCount: 1,
+                latestMessageID: fields.messageID
             )
             if var existing = threads[threadID] {
                 existing.messageCount += 1
@@ -650,6 +653,7 @@ actor GmailClient {
                 if message.date > existing.date {
                     existing.from = message.from
                     existing.date = message.date
+                    existing.latestMessageID = message.latestMessageID
                 }
                 threads[threadID] = existing
             } else {
