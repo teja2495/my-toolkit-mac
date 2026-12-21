@@ -694,8 +694,13 @@ final class DockWindowPopupController {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
 
-        if let bundleURL = NSRunningApplication(processIdentifier: processIdentifier)?.bundleURL ?? bundleURL {
-            if Bundle(url: bundleURL)?.bundleIdentifier == ProjectEditorBundle.t3Code {
+        if var bundleURL = NSRunningApplication(processIdentifier: processIdentifier)?.bundleURL ?? bundleURL {
+            let bundleIdentifier = Bundle(url: bundleURL)?.bundleIdentifier
+            if let bundleIdentifier, ProjectEditorBundle.zedOpenedIdentifiers.contains(bundleIdentifier),
+               let zedURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: ProjectEditorBundle.zed) {
+                bundleURL = zedURL
+            }
+            if bundleIdentifier == ProjectEditorBundle.t3Code {
                 openT3CodeFolder(folderURL.path, bundleURL: bundleURL, configuration: configuration)
                 return
             }
