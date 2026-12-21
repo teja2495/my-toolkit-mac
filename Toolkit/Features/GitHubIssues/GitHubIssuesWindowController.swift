@@ -2535,7 +2535,9 @@ private struct CommentComposer: View {
         .padding(.horizontal, 32)
         .padding(.top, 12)
         .padding(.bottom, 14)
+        .onAppear { text = ReplyDraftStore.text(for: ReplyDraftStore.githubKey(issue)) }
         .onChange(of: text) { oldValue, newValue in
+            ReplyDraftStore.save(newValue, for: ReplyDraftStore.githubKey(issue))
             highlightedSuggestion = 0
             // Typing "@" when only one person can be mentioned puts them in without asking.
             if newValue == oldValue + "@", mention?.query.isEmpty == true, suggestions.count == 1 {
@@ -2568,6 +2570,7 @@ private struct CommentComposer: View {
             do {
                 try await model.postComment(body, on: issue)
                 text = ""
+                ReplyDraftStore.save("", for: ReplyDraftStore.githubKey(issue))
             } catch {
                 self.error = error.localizedDescription
             }

@@ -947,6 +947,10 @@ private struct GmailReplyComposer: View {
         .padding(.horizontal, 32)
         .padding(.top, 12)
         .padding(.bottom, 14)
+        .onAppear { text = ReplyDraftStore.text(for: ReplyDraftStore.gmailKey(thread)) }
+        .onChange(of: text) { _, newValue in
+            ReplyDraftStore.save(newValue, for: ReplyDraftStore.gmailKey(thread))
+        }
     }
 
     private func send() {
@@ -958,6 +962,7 @@ private struct GmailReplyComposer: View {
             do {
                 try await model.reply(body, to: thread, all: replyAll)
                 text = ""
+                ReplyDraftStore.save("", for: ReplyDraftStore.gmailKey(thread))
             } catch {
                 self.error = error.localizedDescription
             }
