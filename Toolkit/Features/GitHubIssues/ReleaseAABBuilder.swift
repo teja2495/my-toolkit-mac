@@ -132,12 +132,21 @@ enum ReleaseAABBuilder {
       [ "$(version_code "$BUILD")" = "$CODE" ] || fail "Couldn't update the version code."
     fi
 
+    # Google Play builds are the `googlePlay` flavor; commits before it was split out only have `standard`.
+    if grep -q 'create("googlePlay")' "$BUILD/$GRADLE_FILE"; then
+      GRADLE_TASK=bundleGooglePlayRelease
+      BUILT_NAME=googlePlayRelease/app-googlePlay-release.aab
+    else
+      GRADLE_TASK=bundleStandardRelease
+      BUILT_NAME=standardRelease/app-standard-release.aab
+    fi
+
     echo "STEP Building AAB"
     cd "$BUILD"
-    ./gradlew --quiet --console=plain --build-cache bundleStandardRelease || fail "The Gradle build failed."
-    BUILT="$BUILD/app/build/outputs/bundle/standardRelease/app-standard-release.aab"
-    [ -f "$BUILT" ] || fail "The build didn't produce app-standard-release.aab."
-    AAB="$WORK/app-standard-release.aab"
+    ./gradlew --quiet --console=plain --build-cache "$GRADLE_TASK" || fail "The Gradle build failed."
+    BUILT="$BUILD/app/build/outputs/bundle/$BUILT_NAME"
+    [ -f "$BUILT" ] || fail "The build didn't produce ${BUILT_NAME##*/}."
+    AAB="$WORK/${BUILT_NAME##*/}"
     cp "$BUILT" "$AAB" || fail "Couldn't copy the AAB."
 
     # Gradle's release build is signed with the debug key; replace that with the upload key.

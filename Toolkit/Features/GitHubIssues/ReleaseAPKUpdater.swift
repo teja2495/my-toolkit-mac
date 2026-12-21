@@ -200,7 +200,6 @@ enum ReleaseAPKUpdater {
     GRADLE_FILE="app/build.gradle.kts"
     REPO="teja2495/quick-search"
     SRC="$HOME/Projects/quick-search"
-    BUILT_NAME="app-standard-release.apk"
     RELEASE_DIGEST="2149d96b24b9f51467893c9bbc859d6c1833607e0a326e431af8e023ae075b8a"
     export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
     if [ -z "${JAVA_HOME:-}" ]; then
@@ -240,6 +239,16 @@ enum ReleaseAPKUpdater {
     prepare_build_folder origin/main
     BUILT_FROM="$(git -C "$BUILD" rev-parse HEAD)"
     COMMIT="$(git -C "$BUILD" rev-parse --short HEAD)"
+    # GitHub releases are the `github` flavor; commits before it was split out only have `standard`.
+    if grep -q 'create("github")' "$BUILD/$GRADLE_FILE"; then
+      GRADLE_TASK=assembleGithubRelease
+      BUILT_DIR=github/release
+      BUILT_NAME="app-github-release.apk"
+    else
+      GRADLE_TASK=assembleStandardRelease
+      BUILT_DIR=standard/release
+      BUILT_NAME="app-standard-release.apk"
+    fi
 
     VERSION="$(grep -E 'versionName *= *"' "$BUILD/app/build.gradle.kts" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
     # Tags are v<versionName>-<versionCode>; older ones are plain v<versionName>.
@@ -262,8 +271,8 @@ enum ReleaseAPKUpdater {
 
     echo "STEP Building APK"
     cd "$BUILD"
-    ./gradlew --quiet --console=plain --build-cache assembleStandardRelease || fail "The Gradle build failed."
-    BUILT="$BUILD/app/build/outputs/apk/standard/release/$BUILT_NAME"
+    ./gradlew --quiet --console=plain --build-cache "$GRADLE_TASK" || fail "The Gradle build failed."
+    BUILT="$BUILD/app/build/outputs/apk/$BUILT_DIR/$BUILT_NAME"
     [ -f "$BUILT" ] || fail "The build didn't produce $BUILT_NAME."
     APK="$WORK/$APK_NAME"
     cp "$BUILT" "$APK" || fail "Couldn't copy the APK to $APK_NAME."
@@ -350,7 +359,7 @@ enum ReleaseAPKUpdater {
       for OLD in $ASSETS; do
         case "$OLD" in
           "$APK_NAME") ;;
-          "$BUILT_NAME"|quick-search-*.apk)
+          app-github-release.apk|app-standard-release.apk|quick-search-*.apk)
             gh release delete-asset "$TAG" "$OLD" --repo "$REPO" --yes \
               || fail "The APK was uploaded, but removing the old $OLD failed." ;;
         esac
