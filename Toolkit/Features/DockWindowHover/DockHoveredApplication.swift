@@ -32,14 +32,14 @@ enum ProjectEditorBundle {
     ]
 
     /// Apps whose popup opens folders in Zed instead of in the app itself.
-    static let zedOpenedIdentifiers: Set<String> = [
+    static let externallyOpenedIdentifiers: Set<String> = [
         "com.openai.codex",
         "com.anthropic.claudefordesktop",
         "com.todesktop.230313mzl4w4u92",
         "com.google.antigravity",
     ]
 
-    static let zed = "dev.zed.Zed"
+    static let externalFolderEditor = "dev.zed.Zed"
 
     /// T3 Code ignores folders opened through Launch Services; it needs its own CLI.
     static let t3Code = "com.t3tools.t3code"
