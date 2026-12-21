@@ -889,7 +889,7 @@ private struct ReleaseDetail: View {
             GenerateAABSheet(request: request) { model.generateAAB($0) }
         }
         .sheet(item: $fdroidRequest) { candidate in
-            PublishFDroidSheet(candidate: candidate) { model.publishToFDroid(candidate) }
+            PublishFDroidSheet(candidate: candidate) { notes in model.publishToFDroid(candidate, notes: notes) }
         }
         .task(id: release.id) { await model.loadFDroidCandidate() }
     }
@@ -1113,11 +1113,21 @@ private struct ReleaseOptionToggle: View {
 /// Shows exactly what "Publish to F-Droid" is about to send.
 private struct PublishFDroidSheet: View {
     let candidate: ReleaseFDroidPublisher.Candidate
-    let publish: () -> Void
+    /// Gets the notes to send as the changelog, edited or not.
+    let publish: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var notes: String
+
+    init(candidate: ReleaseFDroidPublisher.Candidate, publish: @escaping (String) -> Void) {
+        self.candidate = candidate
+        self.publish = publish
+        _notes = State(initialValue: candidate.notes)
+    }
 
     /// F-Droid cuts off longer changelogs.
     private static let changelogLimit = 500
+
+    private var trimmedNotes: String { notes.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1134,17 +1144,14 @@ private struct PublishFDroidSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Release notes")
                     .foregroundStyle(.secondary)
-                ScrollView {
-                    Text(candidate.notes.isEmpty ? "RELEASE_NOTES.md is empty." : candidate.notes)
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                }
-                .frame(height: 170)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
-                if candidate.notes.count > Self.changelogLimit {
-                    Text("\(candidate.notes.count) characters. F-Droid cuts changelogs off at \(Self.changelogLimit).")
+                TextEditor(text: $notes)
+                    .font(.callout)
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+                    .frame(height: 170)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+                if trimmedNotes.count > Self.changelogLimit {
+                    Text("\(trimmedNotes.count) characters. F-Droid cuts changelogs off at \(Self.changelogLimit).")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -1160,11 +1167,12 @@ private struct PublishFDroidSheet: View {
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Publish") {
+                    let sent = trimmedNotes
                     dismiss()
-                    publish()
+                    publish(sent)
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(candidate.notes.isEmpty)
+                .disabled(trimmedNotes.isEmpty)
             }
         }
         .padding(20)

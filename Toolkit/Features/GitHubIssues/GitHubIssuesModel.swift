@@ -242,13 +242,13 @@ final class GitHubIssuesModel: ObservableObject {
     }
 
     /// Pushes the changelog and the `-fdroid` tag for `candidate`, after a test build.
-    func publishToFDroid(_ candidate: ReleaseFDroidPublisher.Candidate) {
+    func publishToFDroid(_ candidate: ReleaseFDroidPublisher.Candidate, notes: String) {
         guard !isBuildingRelease else { return }
         apkUpdates = [:]
         aabBuild = nil
         fdroidPublish = .init(status: "Starting", isRunning: true)
         fdroidPublishTask = Task {
-            await ReleaseFDroidPublisher.run(candidate) { [weak self] progress in
+            await ReleaseFDroidPublisher.run(candidate, notes: notes) { [weak self] progress in
                 self?.fdroidPublish = progress
             }
             fdroidPublishTask = nil

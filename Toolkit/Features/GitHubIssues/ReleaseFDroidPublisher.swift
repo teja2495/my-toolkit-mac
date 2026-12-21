@@ -53,11 +53,17 @@ enum ReleaseFDroidPublisher {
     }
 
     /// Publishes exactly the commit that was confirmed; if main has moved since, it stops.
+    /// `notes` replaces RELEASE_NOTES.md as the F-Droid changelog when it differs from it.
     @MainActor
-    static func run(_ candidate: Candidate, report: @escaping @MainActor (ReleaseAPKUpdater.Progress) -> Void) async {
+    static func run(
+        _ candidate: Candidate,
+        notes: String,
+        report: @escaping @MainActor (ReleaseAPKUpdater.Progress) -> Void
+    ) async {
+        let edited = notes == candidate.notes ? "" : notes
         let outcome = await ReleaseAPKUpdater.runScript(
             script,
-            arguments: ["release-fdroid-publish", candidate.commit],
+            arguments: ["release-fdroid-publish", candidate.commit, edited],
             logURL: logURL,
             finalStep: "Publishing tag",
             report: report
@@ -91,10 +97,12 @@ enum ReleaseFDroidPublisher {
     git show "$COMMIT:app/src/main/assets/RELEASE_NOTES.md"
     """#
 
-    /// `$1` is the confirmed commit of main. Lines starting with STEP / ERROR / DONE drive the UI.
+    /// `$1` is the confirmed commit of main; `$2`, if not empty, is edited changelog text to use
+    /// instead of RELEASE_NOTES.md. Lines starting with STEP / ERROR / DONE drive the UI.
     private static let script = ReleaseBuildFolder.functions + #"""
     set -euo pipefail
     COMMIT="$1"
+    EDITED_NOTES="${2-}"
     SRC="$HOME/Projects/quick-search"
     METADATA_URL="https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/com.tk.quicksearch.yml"
     UPDATE_RULE='UpdateCheckMode: Tags ^([0-9.]+)-fdroid$'
@@ -140,7 +148,7 @@ enum ReleaseFDroidPublisher {
     [ -z "$REMOTE_TAG" ] || fail "$VERSION was already sent to F-Droid."
     ! git rev-parse --quiet --verify "refs/tags/$TAG" >/dev/null || fail "The tag $TAG already exists in your local quick-search."
     NOTES="app/src/main/assets/RELEASE_NOTES.md"
-    [ -s "$NOTES" ] || fail "RELEASE_NOTES.md is empty."
+    [ -n "$EDITED_NOTES" ] || [ -s "$NOTES" ] || fail "RELEASE_NOTES.md is empty."
 
     METADATA="$(curl -fsSL --max-time 30 "$METADATA_URL")" || fail "Couldn't read F-Droid's metadata to check its update rule."
     grep -qxF "$UPDATE_RULE" <<< "$METADATA" || fail "F-Droid's update rule changed, so it may not pick up $TAG."
@@ -151,9 +159,13 @@ enum ReleaseFDroidPublisher {
     echo "STEP Adding changelog"
     CHANGELOG="fastlane/metadata/android/en-US/changelogs/$CODE.txt"
     mkdir -p "$(dirname "$CHANGELOG")"
-    cp "$NOTES" "$CHANGELOG"
+    if [ -n "$EDITED_NOTES" ]; then
+      printf '%s\n' "$EDITED_NOTES" > "$CHANGELOG"
+    else
+      cp "$NOTES" "$CHANGELOG"
+    fi
     git add -- "$CHANGELOG" || fail "Couldn't add the changelog."
-    git diff --cached --check || fail "RELEASE_NOTES.md has trailing spaces or conflict markers."
+    git diff --cached --check || fail "The release notes have trailing spaces or conflict markers."
 
     echo "STEP Building F-Droid APK"
     ./gradlew --quiet --console=plain --build-cache assembleFdroidRelease || fail "The F-Droid build failed."
