@@ -51,14 +51,14 @@ enum GitHubIssueKind {
     private static let autoPrefixed: Set<String> = ["feature", "enhancement", "bug"]
 
     /// The title an issue labelled feature, enhancement or bug should get, or nil if it's fine as is.
-    /// Prefixes already there of those kinds, or of any kind the issue is labelled with, are kept.
+    /// Prefixes without a matching label are dropped. Question and other ones are never added.
     static func missingPrefixTitle(_ title: String, labels: [String]) -> String? {
         let labelled = kinds(of: labels)
-        let wanted = labelled.filter(autoPrefixed.contains)
+        guard labelled.contains(where: autoPrefixed.contains) else { return nil }
         let current = splitPrefixes(title).kinds
-        guard !wanted.isEmpty, !Set(wanted).isSubset(of: current) else { return nil }
-        let kept = current.filter { autoPrefixed.contains($0) || labelled.contains($0) }
-        return self.title(title, kinds: kept + labelled)
+        let wanted = labelled.filter { autoPrefixed.contains($0) || current.contains($0) }
+        guard Set(wanted) != Set(current) else { return nil }
+        return self.title(title, kinds: wanted)
     }
 }
 
@@ -698,8 +698,8 @@ final class GitHubIssuesModel: ObservableObject {
         }
     }
 
-    /// Puts "[Feature]", "[Enhancement]" and/or "[Bug]" on loaded issues that have the labels but not
-    /// the prefixes, and saves the titles to GitHub. Runs apart from the refresh, so a reload doesn't cut a
+    /// Makes the "[Feature]", "[Enhancement]" and "[Bug]" prefixes of loaded issues with those labels
+    /// match the labels, and saves the titles to GitHub. Runs apart from the refresh, so a reload doesn't cut a
     /// save short. Stops at the first failure; the next load tries again.
     private func addMissingTitlePrefixes() {
         guard titlePrefixTask == nil else { return }

@@ -2,7 +2,7 @@ import Foundation
 
 /// Which open issues the window lists, by label. Empty lists mean no filtering.
 struct GitHubIssuesFilter: Equatable {
-    /// Show an issue only if it has at least one of these labels.
+    /// Show a labelled issue only if it has at least one of these labels. Unlabelled ones always pass.
     var includeLabels: [String] = []
     /// Hide an issue if it has any of these labels.
     var excludeLabels: [String] = []
@@ -20,7 +20,7 @@ struct GitHubIssuesFilter: Equatable {
     func matches(_ issue: GitHubIssue) -> Bool {
         let names = Set(issue.labels.map { $0.name.lowercased() })
         if excludeLabels.contains(where: { names.contains($0) }) { return false }
-        return includeLabels.isEmpty || includeLabels.contains(where: { names.contains($0) })
+        return names.isEmpty || includeLabels.isEmpty || includeLabels.contains(where: { names.contains($0) })
     }
 
     static func parse(_ text: String) -> [String] {
