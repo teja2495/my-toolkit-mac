@@ -9,6 +9,7 @@ nonisolated struct PhoneADBDevice: Equatable, Sendable {
     /// Matches the Android app's `"${Build.MANUFACTURER.capitalized} ${Build.MODEL}"` device name.
     let name: String
     let ipAddresses: Set<String>
+    let isTV: Bool
 }
 
 /// Reads phone data over ADB. All calls block, so run them off the main thread.
@@ -35,7 +36,7 @@ nonisolated enum PhoneADBClient {
     }
 
     static func deviceDetails(serial: String) -> PhoneADBDevice? {
-        let script = "getprop ro.product.manufacturer; getprop ro.product.model; ip -o addr 2>/dev/null"
+        let script = "getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.characteristics; ip -o addr 2>/dev/null"
         guard let output = try? shell(serial: serial, script, timeout: 5).stringValue else { return nil }
         let lines = output.split(whereSeparator: \.isNewline).map(String.init)
         guard lines.count >= 2 else { return nil }
@@ -51,7 +52,22 @@ nonisolated enum PhoneADBClient {
             let address = tokens[index + 1].split(separator: "/").first.map(String.init) ?? ""
             if !address.isEmpty { addresses.insert(normalizedIPAddress(address)) }
         }
-        return PhoneADBDevice(serial: serial, name: name, ipAddresses: addresses)
+        let isTV = lines.count > 2 && isTVCharacteristics(lines[2])
+        return PhoneADBDevice(serial: serial, name: name, ipAddresses: addresses, isTV: isTV)
+    }
+
+    /// The first connected device that isn't a TV.
+    static func phoneSerial() -> String? {
+        connectedSerials()?.first { serial in
+            guard let result = try? shell(serial: serial, "getprop ro.build.characteristics", timeout: 5),
+                  result.status == 0, let characteristics = result.stringValue else { return false }
+            return !isTVCharacteristics(characteristics)
+        }
+    }
+
+    /// `ro.build.characteristics` is a comma-separated list, e.g. "tv,nosdcard".
+    private static func isTVCharacteristics(_ value: String) -> Bool {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",").contains("tv")
     }
 
     static func normalizedIPAddress(_ address: String) -> String {

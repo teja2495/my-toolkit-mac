@@ -3,6 +3,7 @@ import AppKit
 enum PhoneScreenshot {
     private enum CaptureError: LocalizedError {
         case adbMissing
+        case noPhone
         case captureFailed
         case invalidImage
 
@@ -10,8 +11,10 @@ enum PhoneScreenshot {
             switch self {
             case .adbMissing:
                 return "ADB was not found. Install Android SDK Platform-Tools."
+            case .noPhone:
+                return "No phone is connected over ADB."
             case .captureFailed:
-                return "ADB screen capture failed. Check that one Android device is connected and authorized."
+                return "ADB screen capture failed. Check that the phone is connected and authorized."
             case .invalidImage:
                 return "The phone did not return a valid PNG screenshot."
             }
@@ -73,11 +76,12 @@ enum PhoneScreenshot {
 
     private static func captureWithADB() throws -> (png: Data, tiff: Data) {
         guard let adb = adbExecutable() else { throw CaptureError.adbMissing }
+        guard let serial = PhoneADBClient.phoneSerial() else { throw CaptureError.noPhone }
 
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: adb)
-        process.arguments = ["exec-out", "screencap", "-p"]
+        process.arguments = ["-s", serial, "exec-out", "screencap", "-p"]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         try process.run()

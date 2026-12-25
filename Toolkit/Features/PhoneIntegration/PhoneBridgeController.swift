@@ -2014,7 +2014,7 @@ final class PhoneBridgeController: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return }
-        let devices = serials.compactMap { adbDeviceDetailsBySerial[$0] }
+        let devices = serials.compactMap { adbDeviceDetailsBySerial[$0] }.filter { !$0.isTV }
         let match = matchingADBDevice(in: devices)
         let disconnectedName = isManuallyDisconnected ? match?.name : nil
         if disconnectedADBDeviceName != disconnectedName {
