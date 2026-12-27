@@ -123,7 +123,7 @@ actor GmailClient {
             guard count > 0 else { return [] }
             let first = max(1, count - limit + 1)
             let responses = try await session.run([.raw("FETCH \(first):\(count) \(Self.summaryItems)")])
-            return Self.summaries(from: responses)
+            return Self.summaries(from: responses, me: self.address)
         }
     }
 
@@ -143,7 +143,7 @@ actor GmailClient {
             // Several messages can share a thread, so fetch more than the threads wanted.
             let set = uids.suffix(limit * 4).map(String.init).joined(separator: ",")
             let responses = try await session.run([.raw("UID FETCH \(set) \(Self.summaryItems)")])
-            return Array(Self.summaries(from: responses).prefix(limit))
+            return Array(Self.summaries(from: responses, me: self.address).prefix(limit))
         }
     }
 
@@ -645,9 +645,12 @@ actor GmailClient {
         return fields
     }
 
-    /// Groups fetched messages into threads, newest thread first.
-    private static func summaries(from responses: [[IMAPValue]]) -> [GmailThreadSummary] {
+    /// Groups fetched messages into threads, newest thread first. A thread's sender is the latest
+    /// one who isn't you, so your own reply doesn't replace the other person's name.
+    private static func summaries(from responses: [[IMAPValue]], me: String) -> [GmailThreadSummary] {
+        let me = me.lowercased()
         var threads: [UInt64: GmailThreadSummary] = [:]
+        var otherSenders: [UInt64: (from: GmailAddress, date: Date)] = [:]
         for response in responses {
             guard let fields = fetchFields(response), let threadID = fields.threadID else { continue }
             let headers = GmailMIME.split(fields.body("BODY[HEADER") ?? Data())
@@ -662,6 +665,9 @@ actor GmailClient {
                 messageCount: 1,
                 latestMessageID: fields.messageID
             )
+            if message.from.email.lowercased() != me, date >= otherSenders[threadID]?.date ?? .distantPast {
+                otherSenders[threadID] = (message.from, date)
+            }
             if var existing = threads[threadID] {
                 existing.messageCount += 1
                 existing.isUnread = existing.isUnread || message.isUnread
@@ -676,6 +682,7 @@ actor GmailClient {
                 threads[threadID] = message
             }
         }
+        for (id, sender) in otherSenders { threads[id]?.from = sender.from }
         return threads.values.sorted { $0.date > $1.date }
     }
 
