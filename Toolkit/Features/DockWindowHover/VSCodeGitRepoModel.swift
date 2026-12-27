@@ -8,7 +8,7 @@ enum VSCodeRepoCommitState: Equatable {
 }
 
 /// Tracks which VS Code project folders have uncommitted changes and runs
-/// Codex to commit and push them. Owned by the popup controller so commit
+/// git to commit and push them, with an AI-written message. Owned by the popup controller so commit
 /// jobs keep running after the popup hides.
 @MainActor
 final class VSCodeGitRepoModel: ObservableObject {
@@ -22,7 +22,28 @@ final class VSCodeGitRepoModel: ObservableObject {
 
     var onChange: (() -> Void)?
 
+    /// Keeps a commit error on screen while the pointer is over it, so its tooltip can be read.
+    var isHoveringCommitError = false
+
     private var refreshGeneration: UInt64 = 0
+    private var failureDismissTasks: [String: Task<Void, Never>] = [:]
+
+    /// Call while the commit buttons are on screen: clears each failure 3 seconds after it was first seen.
+    func markCommitFailuresSeen() {
+        for (path, state) in commitStates where failureDismissTasks[path] == nil {
+            guard case .failed = state else { continue }
+            failureDismissTasks[path] = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                while !Task.isCancelled, self?.isHoveringCommitError == true {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.failureDismissTasks[path] = nil
+                self.commitStates[path] = nil
+                self.onChange?()
+            }
+        }
+    }
 
     func isDirty(_ path: String) -> Bool {
         dirtyPaths.contains(path)
@@ -100,14 +121,15 @@ final class VSCodeGitRepoModel: ObservableObject {
 
     func commitAndPush(path: String) {
         guard commitStates[path] != .running else { return }
+        failureDismissTasks.removeValue(forKey: path)?.cancel()
         commitStates[path] = .running
         onChange?()
 
         Task { @MainActor in
-            // Nothing to commit means only a push is needed, which doesn't need Codex.
+            // Nothing to commit means only a push is needed, which doesn't need a message.
             let needsCommit = await Self.hasUncommittedChanges(at: path)
             let result = needsCommit
-                ? await Self.runCodexCommitAndPush(in: path)
+                ? await Self.runCommitAndPush(in: path)
                 : await Self.runGitPush(in: path)
             let isDirty = await Self.hasUncommittedChanges(at: path)
             let unpushedCount = await Self.unpushedCommitCount(at: path)
@@ -126,7 +148,7 @@ final class VSCodeGitRepoModel: ObservableObject {
             if let failure = result.failureMessage {
                 commitStates[path] = .failed(failure)
             } else if isDirty {
-                commitStates[path] = .failed("Codex finished but uncommitted changes remain.\n\(result.output)")
+                commitStates[path] = .failed("Commit finished but uncommitted changes remain.\n\(result.output)")
             } else if unpushedCount > 0 {
                 commitStates[path] = .failed("Committed, but \(unpushedCount) commit(s) were not pushed.\n\(result.output)")
             } else {
@@ -321,17 +343,17 @@ final class VSCodeGitRepoModel: ObservableObject {
         return Int(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     }
 
-    // MARK: - Codex
+    // MARK: - Commit
 
-    private struct CodexResult {
+    private struct CommitResult {
         let output: String
         let failureMessage: String?
     }
 
     private static let maxDiffCharacters = 60_000
 
-    /// Collects status, diff, and log up front so Codex can go straight to
-    /// committing instead of spending model turns inspecting the repo.
+    /// Collects status, diff, and log up front so the model can write the
+    /// message without spending turns inspecting the repo.
     private static func commitPrompt(for path: String) async -> String {
         async let status = gitOutput(["status", "--porcelain=v1", "--branch"], in: path)
         async let stat = gitOutput(["diff", "HEAD", "--stat"], in: path)
@@ -345,14 +367,10 @@ final class VSCodeGitRepoModel: ObservableObject {
         }
 
         return """
-        Commit and push the pending changes in this git repository. All the context you need is below, so do not run any inspection commands.
+        Write a git commit message for the pending changes below. All the context you need is here, so do not run any commands or edit any files.
 
-        Write a concise, descriptive commit message for these changes that matches the style of the recent commits. Then run exactly one shell command:
-        git add -A && git commit -m "<subject>" [-m "<body>"] && git push
-        If the branch has no upstream (no "..." in the status header line), use `git push -u origin HEAD` instead of `git push`.
-
-        Rules: do not edit, create, or delete any files; do not amend, rebase, force-push, or rewrite history. If the command fails, explain the error.
-        When finished, reply with only the commit subject line.
+        Make it concise and descriptive, matching the style of the recent commits: a subject line, plus a short body after a blank line only if needed. Do not use issue-closing keywords such as "Fixes #N" or "Closes #N"; use "Refs #N" instead.
+        Reply with only the commit message, without quotes or code fences.
 
         ## git status --branch
         \(await status)
@@ -377,7 +395,7 @@ final class VSCodeGitRepoModel: ObservableObject {
         return output.isEmpty ? "(none)" : output
     }
 
-    private static func runGitPush(in path: String) async -> CodexResult {
+    private static func runGitPush(in path: String) async -> CommitResult {
         let upstream = await ProcessRunner.run(
             executable: "/usr/bin/git",
             arguments: ["-C", path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]
@@ -390,49 +408,94 @@ final class VSCodeGitRepoModel: ObservableObject {
         // git push reports progress on stderr even when it succeeds.
         let output = (result.stdout + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
         if result.status != 0 {
-            return CodexResult(
+            return CommitResult(
                 output: output,
                 failureMessage: "git push failed (exit \(result.status)).\n\(String(output.suffix(600)))"
             )
         }
-        return CodexResult(output: output, failureMessage: nil)
+        return CommitResult(output: output, failureMessage: nil)
     }
 
-    private static func runCodexCommitAndPush(in path: String) async -> CodexResult {
+    private static func runCommitAndPush(in path: String) async -> CommitResult {
+        // `git add -A` would mark conflicted files as resolved.
+        let conflicts = await runGit(["diff", "--name-only", "--diff-filter=U"], in: path)
+        let conflictedFiles = conflicts.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard conflictedFiles.isEmpty else {
+            return CommitResult(output: "", failureMessage: "Unresolved merge conflicts:\n\(conflictedFiles)")
+        }
+
+        let message = await commitMessage(for: path)
+        for arguments in [["add", "-A"], ["commit", "-m", message]] {
+            let result = await runGit(arguments, in: path)
+            guard result.status == 0 else {
+                let output = (result.stdout + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+                return CommitResult(
+                    output: output,
+                    failureMessage: "git \(arguments[0]) failed (exit \(result.status)).\n\(String(output.suffix(600)))"
+                )
+            }
+        }
+        return await runGitPush(in: path)
+    }
+
+    private static func runGit(_ arguments: [String], in path: String) async -> ProcessRunner.Result {
+        await ProcessRunner.run(executable: "/usr/bin/git", arguments: ["-C", path] + arguments)
+    }
+
+    /// Tries Codex, then Claude, then falls back to listing the changed files,
+    /// so an unavailable model never blocks a commit.
+    private static func commitMessage(for path: String) async -> String {
         let prompt = await commitPrompt(for: path)
-        let result = await ProcessRunner.run(
-            executable: "/usr/bin/env",
-            arguments: [
-                "codex",
-                "exec",
+        let commands = [
+            [
+                "codex", "exec",
                 "--cd", path,
                 // A commit message is a light task; a small model at low effort is much faster.
                 "--model", "gpt-5.6-luna",
                 "-c", "model_reasoning_effort=\"low\"",
-                // workspace-write keeps .git read-only, so commits need full access.
-                "--sandbox", "danger-full-access",
+                "--sandbox", "read-only",
                 "--ephemeral",
                 prompt
             ],
-            currentDirectory: path
-        )
+            [
+                "claude", "-p", prompt,
+                "--model", "haiku",
+                "--tools", "",
+                "--setting-sources", "",
+                "--strict-mcp-config",
+                "--no-session-persistence"
+            ]
+        ]
+        for command in commands {
+            let result = await ProcessRunner.run(
+                executable: "/usr/bin/env",
+                arguments: command,
+                currentDirectory: path
+            )
+            guard result.status == 0 else { continue }
+            let message = result.stdout
+                .components(separatedBy: .newlines)
+                .filter { !$0.hasPrefix("```") }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !message.isEmpty { return message }
+        }
+        return await basicCommitMessage(for: path)
+    }
 
-        let output = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if result.status == 127 {
-            return CodexResult(
-                output: output,
-                failureMessage: "codex was not found. Install it with: npm install -g @openai/codex"
-            )
-        }
-        if result.status != 0 {
-            let error = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            let tail = String(error.suffix(600))
-            return CodexResult(
-                output: output,
-                failureMessage: "codex failed (exit \(result.status)).\n\(tail.isEmpty ? output : tail)"
-            )
-        }
-        return CodexResult(output: output, failureMessage: nil)
+    private static func basicCommitMessage(for path: String) async -> String {
+        let changed = await runGit(["-c", "core.quotepath=false", "diff", "HEAD", "--name-only"], in: path)
+        let untracked = await runGit(
+            ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+            in: path
+        )
+        let names = (changed.stdout + "\n" + untracked.stdout)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+            .map { ($0 as NSString).lastPathComponent }
+        guard !names.isEmpty else { return "Update files" }
+        let listed = names.prefix(3).joined(separator: ", ")
+        return names.count > 3 ? "Update \(listed) and \(names.count - 3) more" : "Update \(listed)"
     }
 }
 

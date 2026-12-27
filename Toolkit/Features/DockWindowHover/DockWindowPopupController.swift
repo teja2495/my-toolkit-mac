@@ -211,6 +211,7 @@ final class DockWindowPopupController {
         }
         vscodeGitRepos.onChange = { [weak self] in
             self?.resizeForCurrentContent()
+            self?.markCommitFailuresSeenIfVisible()
         }
 
         makePanelHierarchyTransparent()
@@ -238,6 +239,15 @@ final class DockWindowPopupController {
         let size = preferredSize(for: app, windows: windows)
         panel.setFrame(frame(for: size, anchoredTo: app.dockItemFrame), display: true)
         panel.orderFrontRegardless()
+        markCommitFailuresSeenIfVisible()
+    }
+
+    private func markCommitFailuresSeenIfVisible() {
+        guard panel.isVisible,
+              let app = latestPreferredSizeInputs?.app,
+              isVSCodeBundle(app.bundleIdentifier)
+        else { return }
+        vscodeGitRepos.markCommitFailuresSeen()
     }
 
     func updateContent(
@@ -252,11 +262,13 @@ final class DockWindowPopupController {
         setView(for: app, windows: windows)
         let size = preferredSize(for: app, windows: windows)
         panel.setFrame(frame(for: size, anchoredTo: app.dockItemFrame), display: true)
+        markCommitFailuresSeenIfVisible()
     }
 
     func hide() {
         vscodeFolderSearch.reset()
         latestPreferredSizeInputs = nil
+        vscodeGitRepos.isHoveringCommitError = false
         panel.orderOut(nil)
     }
 
@@ -957,7 +969,8 @@ private struct DockWindowPopupView: View {
         guard state != nil || vscodeGitRepos.hasPendingChanges(path) else { return nil }
         return WindowRowGitAction(
             state: state,
-            onCommitAndPush: { onCommitAndPush(path) }
+            onCommitAndPush: { onCommitAndPush(path) },
+            onHover: { vscodeGitRepos.isHoveringCommitError = $0 }
         )
     }
 
@@ -968,6 +981,7 @@ private struct DockWindowPopupView: View {
         return WindowRowGitAction(
             state: vscodeGitRepos.bulkCommitState,
             onCommitAndPush: onCommitAndPushAll,
+            onHover: { vscodeGitRepos.isHoveringCommitError = $0 },
             idleHelp: "Commit & push all \(count) repo\(count == 1 ? "" : "s") with changes"
         )
     }
@@ -1394,7 +1408,8 @@ private struct ToolkitActionRow: View {
 private struct WindowRowGitAction {
     let state: VSCodeRepoCommitState?
     let onCommitAndPush: () -> Void
-    var idleHelp: String = "Commit & push with Codex"
+    let onHover: (Bool) -> Void
+    var idleHelp: String = "Commit & push"
 }
 
 private struct WindowRowRunAction {
@@ -1476,13 +1491,14 @@ private struct GitCommitPushButton: View {
         }
         .buttonStyle(.plain)
         .disabled(action.state == .running || action.state == .succeeded)
+        .onHover(perform: action.onHover)
         .help(helpText)
     }
 
     private var helpText: String {
         switch action.state {
         case .running:
-            return "Codex is committing and pushing…"
+            return "Committing and pushing…"
         case .succeeded:
             return "Committed and pushed"
         case .failed(let message):
