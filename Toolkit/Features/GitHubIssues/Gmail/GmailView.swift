@@ -112,19 +112,29 @@ struct GmailView: View {
         } else {
             List(selection: $model.selection) {
                 Section {
-                    if model.threads.isEmpty {
+                    if model.inboxThreads.isEmpty {
                         Text("Inbox is empty.")
                             .scaledFont(12)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 6)
                             .selectionDisabled()
                     }
-                    ForEach(model.threads) { thread in
+                    ForEach(model.inboxThreads) { thread in
                         row(thread, isArchived: false)
                     }
                 } header: {
                     Text("Inbox")
                         .background(SubtleScrollers())
+                }
+
+                if !model.moreThreads.isEmpty {
+                    Section(isExpanded: $model.showsMore) {
+                        ForEach(model.moreThreads) { thread in
+                            row(thread, isArchived: false)
+                        }
+                    } header: {
+                        Text("More (\(model.moreThreads.count))")
+                    }
                 }
 
                 Section(isExpanded: $model.showsArchived) {

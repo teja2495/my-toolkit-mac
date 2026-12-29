@@ -312,6 +312,14 @@ final class AppBootstrapper: ObservableObject {
         }
     }
 
+    @Published var gmailMoreSenders: String = "" {
+        didSet {
+            guard oldValue != gmailMoreSenders else { return }
+            UserDefaults.standard.set(gmailMoreSenders, forKey: GmailModel.moreSendersKey)
+            GitHubIssuesWindowController.existing?.gmail.moreSendersChanged()
+        }
+    }
+
     private var githubIssuesFilter: GitHubIssuesFilter {
         GitHubIssuesFilter(include: githubIssuesIncludeLabels, exclude: githubIssuesExcludeLabels)
     }
@@ -369,6 +377,7 @@ final class AppBootstrapper: ObservableObject {
         githubIssuesIncludeLabels = UserDefaults.standard.string(forKey: Self.githubIssuesIncludeLabelsKey) ?? ""
         githubIssuesExcludeLabels = UserDefaults.standard.string(forKey: Self.githubIssuesExcludeLabelsKey) ?? ""
         gmailAddress = UserDefaults.standard.string(forKey: GmailModel.addressKey) ?? ""
+        gmailMoreSenders = UserDefaults.standard.string(forKey: GmailModel.moreSendersKey) ?? ""
         restoreFeatureEnabledStates()
         if resolvedDelay != savedDelay {
             UserDefaults.standard.set(resolvedDelay, forKey: Self.dockHoverPopupDelayKey)

@@ -134,6 +134,17 @@ struct GitHubIssuesSettingsView: View {
 
                 SettingsCardDivider()
 
+                SettingsRow(
+                    "More section",
+                    description: "Comma-separated. Inbox emails from these addresses are listed under More."
+                ) {
+                    TextField("name@example.com", text: $bootstrapper.gmailMoreSenders)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
+                }
+
+                SettingsCardDivider()
+
                 SettingsRow("Connection", description: "Signs in to check the address and app password.") {
                     HStack(spacing: 8) {
                         gmailStatus

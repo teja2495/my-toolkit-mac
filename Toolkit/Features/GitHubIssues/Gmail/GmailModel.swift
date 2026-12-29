@@ -11,6 +11,7 @@ import Foundation
 @MainActor
 final class GmailModel: ObservableObject {
     static let addressKey = "gmail.address"
+    static let moreSendersKey = "gmail.moreSenders"
 
     /// Labels never shown as chips, lowercased.
     static let hiddenLabels: Set<String> = ["gift"]
@@ -26,8 +27,11 @@ final class GmailModel: ObservableObject {
         case failed(String)
     }
 
-    /// Inbox threads, newest first.
+    /// Inbox threads, newest first, those under More included.
     @Published private(set) var threads: [GmailThreadSummary] = []
+    @Published var showsMore = false
+    /// Inbox threads from these senders (lowercased) are listed under More instead of Inbox.
+    @Published private var moreSenders = GmailModel.savedMoreSenders()
     /// The latest archived threads, loaded when the Archive section is opened.
     @Published private(set) var archived: [GmailThreadSummary] = []
     @Published var showsArchived = false {
@@ -199,6 +203,23 @@ final class GmailModel: ObservableObject {
     var address: String { credentials?.address ?? "" }
 
     var unreadCount: Int { threads.filter(\.isUnread).count }
+
+    var inboxThreads: [GmailThreadSummary] { threads.filter { !isUnderMore($0) } }
+
+    var moreThreads: [GmailThreadSummary] { threads.filter(isUnderMore) }
+
+    private func isUnderMore(_ thread: GmailThreadSummary) -> Bool {
+        moreSenders.contains(thread.from.email.lowercased())
+    }
+
+    private static func savedMoreSenders() -> Set<String> {
+        let saved = UserDefaults.standard.string(forKey: moreSendersKey) ?? ""
+        return Set(saved.lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+    }
+
+    func moreSendersChanged() {
+        moreSenders = Self.savedMoreSenders()
+    }
 
     var selectedThread: GmailThreadSummary? {
         guard let selection else { return nil }
@@ -551,13 +572,14 @@ final class GmailModel: ObservableObject {
         try await client.trash(threadID)
     }
 
-    /// Takes a thread out of both lists, selecting the next one if it was open.
+    /// Takes a thread out of both lists, selecting the next one in its section if it was open.
     private func removeFromLists(_ threadID: UInt64) {
         let wasSelected = selection == threadID
         var next: UInt64?
         if let index = threads.firstIndex(where: { $0.id == threadID }) {
-            threads.remove(at: index)
-            next = threads.indices.contains(index) ? threads[index].id : threads.last?.id
+            let wasUnderMore = isUnderMore(threads.remove(at: index))
+            let isInSection = { self.isUnderMore($0) == wasUnderMore }
+            next = (threads[index...].first(where: isInSection) ?? threads.last(where: isInSection))?.id
         } else if let index = archived.firstIndex(where: { $0.id == threadID }) {
             archived.remove(at: index)
             next = archived.indices.contains(index) ? archived[index].id : archived.last?.id
