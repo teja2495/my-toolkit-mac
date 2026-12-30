@@ -11,6 +11,7 @@ nonisolated struct GmailThreadSummary: Identifiable, Hashable, Sendable, Codable
     /// Every label on the thread's messages, Gmail's own (like `\Inbox`) included.
     var labels: [String]
     var messageCount: Int
+    var isStarred: Bool { labels.contains("\\Starred") }
     /// The newest listed message (X-GM-MSGID), to tell whether a fetched thread has it yet.
     var latestMessageID: UInt64?
 

@@ -169,6 +169,7 @@ struct GmailView: View {
         GmailThreadRow(
             thread: thread,
             isArchived: isArchived,
+            toggleStar: { model.perform { try await model.setLabel("\\Starred", on: thread.id, isOn: !thread.isStarred) } },
             archive: { model.perform { try await model.archive(thread.id) } },
             moveToInbox: { model.perform { try await model.moveToInbox(thread.id) } },
             delete: { model.perform { try await model.trash(thread.id) } }
@@ -288,10 +289,11 @@ private struct DelayedSpinner: View {
 
 // MARK: - Rows
 
-/// A conversation in the list. Hovering swaps the date for Archive (or Move to Inbox) and Delete.
+/// A conversation in the list. Hovering swaps the date for Star, Archive (or Move to Inbox) and Delete.
 private struct GmailThreadRow: View {
     let thread: GmailThreadSummary
     let isArchived: Bool
+    let toggleStar: () -> Void
     let archive: () -> Void
     let moveToInbox: () -> Void
     let delete: () -> Void
@@ -343,6 +345,12 @@ private struct GmailThreadRow: View {
         .overlay(alignment: .trailing) {
             if isHovering {
                 HStack(spacing: 2) {
+                    rowButton(
+                        thread.isStarred ? "star.fill" : "star",
+                        help: thread.isStarred ? "Unstar" : "Star",
+                        tint: thread.isStarred ? .yellow : nil,
+                        action: toggleStar
+                    )
                     if isArchived {
                         rowButton("tray.and.arrow.up", help: "Move to Inbox", action: moveToInbox)
                     } else {
@@ -365,17 +373,20 @@ private struct GmailThreadRow: View {
     }
 
     private func rowButton(
-        _ symbol: String, help: String, isDestructive: Bool = false, action: @escaping () -> Void
+        _ symbol: String, help: String, isDestructive: Bool = false, tint: Color? = nil,
+        action: @escaping () -> Void
     ) -> some View {
-        GmailRowButton(symbol: symbol, help: help, isDestructive: isDestructive, action: action)
+        GmailRowButton(symbol: symbol, help: help, isDestructive: isDestructive, tint: tint, action: action)
     }
 }
 
-/// Archive / Delete on a hovered row: a 28pt target with its own hover fill, red for Delete.
+/// Star / Archive / Delete on a hovered row: a 28pt target with its own hover fill, red for Delete.
 private struct GmailRowButton: View {
     let symbol: String
     let help: String
     let isDestructive: Bool
+    /// Replaces the usual grey, like yellow for a starred thread.
+    let tint: Color?
     let action: () -> Void
     @State private var isHovering = false
 
@@ -383,7 +394,7 @@ private struct GmailRowButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .scaledFont(13, weight: .medium)
-                .foregroundStyle(isHovering && isDestructive ? Color.red : (isHovering ? Color.primary : Color.secondary))
+                .foregroundStyle(tint ?? (isHovering && isDestructive ? Color.red : (isHovering ? Color.primary : Color.secondary)))
                 .frame(width: 28, height: 26)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)

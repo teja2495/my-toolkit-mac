@@ -202,7 +202,8 @@ final class GmailModel: ObservableObject {
 
     var address: String { credentials?.address ?? "" }
 
-    var unreadCount: Int { threads.filter(\.isUnread).count }
+    /// The badge on the Gmail icon; threads under More are left out.
+    var unreadCount: Int { inboxThreads.filter(\.isUnread).count }
 
     var inboxThreads: [GmailThreadSummary] { threads.filter { !isUnderMore($0) } }
 
